@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"runtime/debug"
@@ -287,7 +290,8 @@ func (b *tokenBucket) Allow() bool {
 
 func envFloatOrDefault(v string, def float64) float64 {
 	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-	if err != nil || f <= 0 {
+	// NaN و ±Inf بدون خطا parse می‌شوند ولی token bucket را قفل/غیرفعال می‌کنند.
+	if err != nil || f <= 0 || math.IsNaN(f) || math.IsInf(f, 0) {
 		return def
 	}
 	return f
@@ -355,6 +359,9 @@ const (
 
 const pgTransientCacheTTL = 15 * time.Second
 const pgConfidentCacheTTL = 30 * time.Second
+
+// pgStaleInfoTTL: مدتی که آخرین info معتبر کاربر در صورت خطای موقت /info (stale-if-error) نگه داشته می‌شود.
+const pgStaleInfoTTL = 6 * time.Hour
 
 // classifyPasarGuardOutcome تنها تابع تفسیر وضعیت HTTP/خطای شبکه در کل
 // پروژه است. هیچ محل دیگری نباید مستقیماً statusCode یا err را تفسیر کند.
@@ -510,11 +517,21 @@ func writePgUserState(event pgStateWriteEvent) error {
 		// TRANSIENT هرگز نباید به اینجا برسد؛ محافظت دفاعی.
 		return nil
 	}
-	_, err := db.Exec(`
-		INSERT INTO token_status(token, is_suspicious, admin_warn_mode, admin_burn_mode, username)
-		VALUES (?, 0, 0, 0, ?)
+	// 📌 ابتدا فقط UPDATE: ردیفی که GC حذف کرده نباید با last_active=0 (و در نتیجه
+	// «جاودانه» نسبت به شرط GC) احیا شود. اگر ردیفی نبود، با last_active=اکنون ساخته
+	// می‌شود تا بعد از دوره‌ی نگهداری قابل GC باشد.
+	res, err := db.Exec(`UPDATE token_status SET username = ? WHERE token = ?`, value, event.Token)
+	if err != nil {
+		return err
+	}
+	if n, rerr := res.RowsAffected(); rerr == nil && n > 0 {
+		return nil
+	}
+	_, err = db.Exec(`
+		INSERT INTO token_status(token, is_suspicious, admin_warn_mode, admin_burn_mode, username, last_active)
+		VALUES (?, 0, 0, 0, ?, ?)
 		ON CONFLICT(token) DO UPDATE SET username = excluded.username
-	`, event.Token, value)
+	`, event.Token, value, time.Now().Unix())
 	return err
 }
 
@@ -621,10 +638,24 @@ func pgDoResolve(token string) pgLookupResult {
 			// رد شدن توسط Rate Limiter یک شکست زیرساختی upstream نیست؛
 			// defer بالا به‌جای ما "حق تماس" را آزاد می‌کند.
 		} else {
-			state, info = fetchPasarGuardUserInfoClassified(token)
-			pgCircuitBreaker.RecordResult(state != pgUserStateTransient)
+			var infra bool
+			state, info, infra = fetchPasarGuardUserInfoClassified(token)
+			// 📌 فقط شکست زیرساختی واقعی (شبکه/timeout/5xx) breaker را باز می‌کند؛ 429،
+			// JSON بدشکل و 4xx غیرمنتظره نشانه‌ی سالم‌بودن upstream‌اند.
+			pgCircuitBreaker.RecordResult(!infra)
 			consumed = true
 		}
+	}
+
+	// 📌 Stale-if-error: در خطای موقت (breaker باز، rate limit، timeout، 5xx) آخرین info
+	// معتبر تا pgStaleInfoTTL نگه داشته می‌شود تا خریدار واقعی (یا اکانت تست) به
+	// لینک‌های عمومی/نامعلوم سقوط نکند. بازنویسی با nil دیگر رخ نمی‌دهد.
+	if state == pgUserStateTransient && hadPrev && prev.info != nil && now.Before(prev.staleUntil) {
+		prev.expiresAt = time.Now().Add(pgTransientCacheTTL)
+		pgUserInfoCacheLock.Lock()
+		pgUserInfoCache[token] = prev
+		pgUserInfoCacheLock.Unlock()
+		return pgLookupResult{State: prev.state, Username: pgUsernameFromCache(prev), Info: prev.info}
 	}
 
 	username := ""
@@ -650,11 +681,16 @@ func pgDoResolve(token string) pgLookupResult {
 			return v.expiresAt
 		})
 	}
+	var staleUntil time.Time
+	if info != nil {
+		staleUntil = time.Now().Add(pgStaleInfoTTL)
+	}
 	pgUserInfoCache[token] = cachedUserInfo{
 		info:           info,
 		state:          state,
 		persistedValue: persistedValue,
 		expiresAt:      time.Now().Add(ttl),
+		staleUntil:     staleUntil,
 	}
 	pgUserInfoCacheLock.Unlock()
 
@@ -682,12 +718,17 @@ var firewallPendingDevices = make(map[string]int)
 // رویدادها generation را در لحظه‌ی *ساخته‌شدن* ثبت می‌کنند و worker قبل
 // از اعمال نوشتن، آن را با generation فعلی توکن مقایسه می‌کند.
 //
-// ⚠️ این نقشه عمداً هرگز evict نمی‌شود. اگر یک entry حذف شود و بعداً دوباره
-// برای همان توکن ساخته شود، currentTokenGeneration به‌اشتباه صفر برمی‌گرداند
-// — یعنی یک event قدیمی با generation=0 (از قبل از هر reset) دوباره با
-// generation فعلی «صفرِ بازسازی‌شده» برابر می‌شود و داده‌ی پاک‌شده Resurrect
-// می‌شود. صحت این نقشه از محدودبودن مصرف حافظه‌اش مهم‌تر است؛ چون فقط با
-// اکشن دستی ادمین (نه ترافیک مهاجم) رشد می‌کند، این ریسک پذیرفته‌شده است.
+// 📌 نقشه‌ی محدود‌شده بدون Resurrection (شمارنده‌ی سراسری + کف):
+//   - همه‌ی generationها از یک شمارنده‌ی سراسری یکنوا (firewallGenCounter) ساخته
+//     می‌شوند و currentTokenGeneration = max(کف سراسری، generation خودِ توکن).
+//   - evict کردن یک entry، کف سراسری را حداقل تا generation همان entry بالا می‌برد؛
+//     پس generationِ هیچ توکنی هرگز کاهش نمی‌یابد و eventهای قدیمی‌تر از آخرین
+//     reset/GC همچنان رد می‌شوند (هیچ «صفرِ بازسازی‌شده»ای وجود ندارد).
+//   - تنها اثر جانبی: eventهای معتبرِ «در پرواز» در لحظه‌ی evict شاید رد شوند که
+//     خودترمیم است (در درخواست بعدی دوباره ثبت می‌شوند).
+//   - رشد نقشه با توکن‌های جعلی (که GC برایشان bump می‌زند) با سقف
+//     firewallGenerationLimit و prune دوره‌ای (۲۴ ساعت) محدود می‌شود.
+//
 // ============================================================
 type tokenGenerationEntry struct {
 	Gen        uint64
@@ -697,20 +738,92 @@ type tokenGenerationEntry struct {
 var firewallGenerationMu sync.Mutex
 var firewallGeneration = make(map[string]tokenGenerationEntry)
 
+// firewallGenCounter منبع یکنوای تمام generationهاست؛ firewallGenFloor کف سراسری
+// (حداکثر generationِ entryهای evict‌شده). هر دو زیر firewallGenerationMu.
+var firewallGenCounter uint64
+var firewallGenFloor uint64
+
+// سقف نرم اندازه‌ی نقشه (در تست قابل تغییر) و حداکثر عمر entry برای prune دوره‌ای.
+// entryها پس از ۲۴ ساعت بدون bump حذف می‌شوند، پس اندازه‌ی معمول فقط به‌اندازه‌ی توکن‌های
+// فعال اخیر است؛ ۲۰۰٬۰۰۰ صرفاً حاشیه‌ی اطمینان است (حدود ۳۰ مگابایت در بدترین حالت).
+var firewallGenerationLimit = 200000
+
+const firewallGenerationMaxAge = 24 * time.Hour
+
 func currentTokenGeneration(token string) uint64 {
 	firewallGenerationMu.Lock()
 	defer firewallGenerationMu.Unlock()
-	return firewallGeneration[token].Gen
+	g := firewallGenFloor
+	if e, ok := firewallGeneration[token]; ok && e.Gen > g {
+		g = e.Gen
+	}
+	return g
 }
 
 func bumpTokenGeneration(token string) uint64 {
 	firewallGenerationMu.Lock()
 	defer firewallGenerationMu.Unlock()
-	entry := firewallGeneration[token]
-	entry.Gen++
-	entry.LastBumped = time.Now()
-	firewallGeneration[token] = entry
-	return entry.Gen
+	if _, exists := firewallGeneration[token]; !exists && len(firewallGeneration) >= firewallGenerationLimit {
+		evictOneTokenGenerationLocked()
+	}
+	firewallGenCounter++
+	firewallGeneration[token] = tokenGenerationEntry{Gen: firewallGenCounter, LastBumped: time.Now()}
+	return firewallGenCounter
+}
+
+// evictOneTokenGenerationLocked قدیمی‌ترین entry از یک نمونه‌ی K‌تایی را حذف و کف را بالا می‌برد.
+func evictOneTokenGenerationLocked() {
+	var oldestKey string
+	var oldest tokenGenerationEntry
+	found := false
+	sampled := 0
+	for k, e := range firewallGeneration {
+		if !found || e.LastBumped.Before(oldest.LastBumped) {
+			oldestKey, oldest, found = k, e, true
+		}
+		sampled++
+		if sampled >= firewallSampledEvictK {
+			break
+		}
+	}
+	if found {
+		if oldest.Gen > firewallGenFloor {
+			firewallGenFloor = oldest.Gen
+		}
+		delete(firewallGeneration, oldestKey)
+	}
+}
+
+// pruneTokenGenerations entryهای قدیمی‌تر از maxAge را حذف می‌کند (کف را بالا می‌برد، پس امن است).
+func pruneTokenGenerations(maxAge time.Duration) int {
+	cutoff := time.Now().Add(-maxAge)
+	firewallGenerationMu.Lock()
+	defer firewallGenerationMu.Unlock()
+	removed := 0
+	for k, e := range firewallGeneration {
+		if e.LastBumped.Before(cutoff) {
+			if e.Gen > firewallGenFloor {
+				firewallGenFloor = e.Gen
+			}
+			delete(firewallGeneration, k)
+			removed++
+		}
+	}
+	return removed
+}
+
+// redactToken توکن خام را برای لاگ ماسک می‌کند (توکن ساب در حکم credential است).
+func redactToken(token string) string {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "<empty>"
+	}
+	sum := sha256.Sum256([]byte(token))
+	prefix := ""
+	if len(token) > 8 {
+		prefix = token[:4]
+	}
+	return prefix + "…#" + hex.EncodeToString(sum[:3])
 }
 
 type firewallDeviceEvent struct {
@@ -932,6 +1045,11 @@ func FirewallCheck(r *http.Request, token string) FirewallDecision {
 		return result
 	}
 
+	// 📌 یک snapshot از generation، قبل از خواندن وضعیت/شمارش دستگاه. هر دو مسیر
+	// async (ثبت دستگاه و علامت‌گذاری مشکوک) همین مقدار را می‌گیرند؛ پس اگر reset
+	// بین خواندن count و صف‌کردن اتفاق بیفتد، نتیجه‌ی مبتنی بر شمارش کهنه رد می‌شود.
+	gen := currentTokenGeneration(token)
+
 	// 📌 last_active باید «آخرین اتصال از هر نوع» را نشان دهد، نه فقط دستگاه‌های جدید.
 	// این فراخوانی throttled و کاملاً async است؛ هیچ تأخیری به مسیر اصلی اضافه نمی‌کند.
 	touchFirewallLastActive(token)
@@ -954,12 +1072,17 @@ func FirewallCheck(r *http.Request, token string) FirewallDecision {
 	// uniqueness/MaxDevices دست‌نخورده بماند.
 	clientApp := detectClientApp(userAgent)
 	if ip == "" {
+		// در حالت‌های وابسته به هدر، IP خالی یعنی پروکسی هدر را نفرستاده (یا کسی مستقیم به
+		// پورت سرویس رسیده) و فایروال برای این درخواست رد می‌شود (fail-open) — بی‌صدا نماند.
+		if mode := ipSourceMode(); mode != "legacy" {
+			logThrottled(&fcEmptyIPLastLog, time.Minute, "[Firewall] ⚠️ IP کلاینت در حالت %s تشخیص داده نشد؛ فایروال برای این درخواست‌ها رد می‌شود. تنظیم هدر در پروکسی یا دسترسی مستقیم به پورت سرویس را بررسی کنید.", mode)
+		}
 		return result
 	}
 
 	count, exists, err := checkFirewallDevice(token, ip, osType, settings.ResetWindowHours)
 	if err != nil {
-		log.Printf("[Firewall] device check failed for token=%q: %v; fail-open", token, err)
+		log.Printf("[Firewall] device check failed for token=%s: %v; fail-open", redactToken(token), err)
 		return result
 	}
 
@@ -970,7 +1093,7 @@ func FirewallCheck(r *http.Request, token string) FirewallDecision {
 			return result
 		}
 		if newlyReserved {
-			if !queueFirewallDevice(firewallDeviceEvent{Token: token, IP: ip, OS: osType, ClientApp: clientApp, Generation: currentTokenGeneration(token)}) {
+			if !queueFirewallDevice(firewallDeviceEvent{Token: token, IP: ip, OS: osType, ClientApp: clientApp, Generation: gen}) {
 				releaseFirewallDeviceReservation(token, ip, osType)
 				result.Allow = false
 				return result
@@ -984,7 +1107,7 @@ func FirewallCheck(r *http.Request, token string) FirewallDecision {
 
 	effectiveCount := count + pendingSlots
 	if !status.Suspicious && effectiveCount >= settings.SuspicionThreshold {
-		asyncMarkSuspicious(token)
+		asyncMarkSuspicious(token, gen)
 		result.Suspicious = true
 	}
 
@@ -1227,7 +1350,7 @@ func startFirewallStatusWriter() {
 				firewallPendingSuspiciousMu.Unlock()
 
 				if err != nil {
-					log.Printf("[Firewall] suspicious status write failed for token=%q: %v", event.Token, err)
+					log.Printf("[Firewall] suspicious status write failed for token=%s: %v", redactToken(event.Token), err)
 				}
 				invalidateFirewallStatus(event.Token)
 			}
@@ -1243,16 +1366,13 @@ func startFirewallStatusWriter() {
 	})
 }
 
-func asyncMarkSuspicious(token string) {
+func asyncMarkSuspicious(token string, gen uint64) {
 	if strings.TrimSpace(token) == "" || db == nil {
 		return
 	}
-	// 📌 Generation باید در همین‌جا — نزدیک‌ترین ممکن به لحظه‌ی واقعی
-	// تصمیم‌گیری در FirewallCheck — خوانده و *ذخیره* شود، نه بعداً هنگام
-	// صف‌بندی یا retry دوباره خوانده شود. وگرنه یک reset هم‌زمان می‌تواند
-	// این event را (حتی در یک retry دقایق بعد) با generation جدید
-	// اشتباهاً مهر بزند.
-	gen := currentTokenGeneration(token)
+	// 📌 gen همان snapshotی است که FirewallCheck *قبل از خواندن وضعیت/شمارش* گرفته؛
+	// هرگز اینجا یا در retryهای بعدی دوباره خوانده نمی‌شود. وگرنه یک reset هم‌زمان
+	// می‌تواند تصمیمِ مبتنی بر شمارش کهنه را با generation جدید مهر بزند.
 
 	invalidateFirewallStatus(token)
 	startFirewallStatusWriter()
@@ -1485,9 +1605,69 @@ func getFirewallTokenDevices(token string) []FirewallDeviceLogRow {
 	return out
 }
 
+// logThrottled حداکثر هر `every` یک‌بار لاگ می‌کند (برای هشدارهایی که ممکن است در هر درخواست رخ دهند).
+func logThrottled(last *atomic.Int64, every time.Duration, format string, args ...interface{}) {
+	now := time.Now().UnixNano()
+	prev := last.Load()
+	if now-prev >= int64(every) && last.CompareAndSwap(prev, now) {
+		log.Printf(format, args...)
+	}
+}
+
+var fcEmptyIPLastLog atomic.Int64
+var pgInfoOversizeLastLog atomic.Int64
+
+// ipSourceMode منبع IP کلاینت را برمی‌گرداند: legacy (پیش‌فرض) | cf | xff_last | real_ip.
+func ipSourceMode() string {
+	switch m := strings.ToLower(strings.TrimSpace(SUB_AGG_IP_SOURCE)); m {
+	case "cf", "xff_last", "real_ip":
+		return m
+	}
+	return "legacy"
+}
+
+func logIPSourceMode() {
+	switch ipSourceMode() {
+	case "cf":
+		log.Printf("🛡️ منبع IP کلاینت: فقط CF-Connecting-IP (SUB_AGG_IP_SOURCE=cf).")
+	case "real_ip":
+		log.Printf("🛡️ منبع IP کلاینت: فقط X-Real-IP (SUB_AGG_IP_SOURCE=real_ip). این هدر باید توسط Nginx لبه (با $remote_addr) بازنویسی شود و پورت آپاچی نباید از بیرون قابل دسترس باشد.")
+	case "xff_last":
+		log.Printf("🛡️ منبع IP کلاینت: آخرین عنصر X-Forwarded-For که پروکسی محلی اضافه کرده (SUB_AGG_IP_SOURCE=xff_last).")
+	default:
+		log.Printf("⚠️ SUB_AGG_IP_SOURCE=legacy: هدر CF-Connecting-IP و اولین عنصر X-Forwarded-For بدون بررسی پذیرفته می‌شوند و قابل جعل‌اند. اگر پروکسی جلوی سرویس این هدرها را بازنویسی نمی‌کند، مقدار real_ip (پشت Nginx لبه)، cf یا xff_last را تنظیم کنید.")
+	}
+}
+
+func parseIPCandidate(s string) string {
+	if ip := net.ParseIP(strings.TrimSpace(s)); ip != nil {
+		return ip.String()
+	}
+	return ""
+}
+
 func extractClientIP(r *http.Request) string {
 	if r == nil {
 		return ""
+	}
+	switch ipSourceMode() {
+	case "cf":
+		return parseIPCandidate(r.Header.Get("CF-Connecting-IP"))
+	case "real_ip":
+		// فقط X-Real-IP که Nginx لبه با $remote_addr جایگزین کرده؛ XFF و CF نادیده گرفته می‌شوند.
+		return parseIPCandidate(r.Header.Get("X-Real-IP"))
+	case "xff_last":
+		// آخرین عنصر را پروکسی مورد اعتماد (Apache/Nginx محلی) اضافه کرده، نه کلاینت.
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			if ip := parseIPCandidate(parts[len(parts)-1]); ip != "" {
+				return ip
+			}
+		}
+		if host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr)); err == nil {
+			return parseIPCandidate(host)
+		}
+		return parseIPCandidate(r.RemoteAddr)
 	}
 	candidates := []string{
 		r.Header.Get("CF-Connecting-IP"),
@@ -1679,6 +1859,9 @@ func gcMutateExpiredChunk(chunk []string, cutoff int64) ([]string, bool) {
 		return nil, false
 	}
 
+	// خواندن تنظیمات قبل از گرفتن قفل (ممکن است به DB برود).
+	suspicionThreshold := getFirewallSettings().SuspicionThreshold
+
 	firewallDBWriteMu.Lock()
 	defer firewallDBWriteMu.Unlock()
 
@@ -1715,9 +1898,13 @@ func gcMutateExpiredChunk(chunk []string, cutoff int64) ([]string, bool) {
 		return nil, false
 	}
 
+	// 📌 فقط is_suspicious دوباره محاسبه می‌شود (بر اساس دستگاه‌های باقی‌مانده در
+	// بازه). فلگ‌های دستی ادمین (admin_warn_mode / admin_burn_mode) هرگز توسط GC
+	// پاک نمی‌شوند و فقط با اقدام صریح ادمین (reset) یا حذف توکن غیرفعال برداشته می‌شوند.
+	recomputeArgs := append([]any{suspicionThreshold}, vArgs...)
 	if _, err := tx.ExecContext(ctx,
-		"UPDATE token_status SET is_suspicious = 0, admin_warn_mode = 0, admin_burn_mode = 0 WHERE token IN ("+vClause+")",
-		vArgs...,
+		"UPDATE token_status SET is_suspicious = CASE WHEN (SELECT COUNT(*) FROM ip_tracking_logs l WHERE l.token = token_status.token) >= ? THEN 1 ELSE 0 END WHERE token IN ("+vClause+")",
+		recomputeArgs...,
 	); err != nil {
 		log.Printf("[FirewallGC] chunk status reset failed: %v", err)
 		return nil, false
@@ -1836,6 +2023,9 @@ func runFirewallGC() {
 	if db == nil {
 		return
 	}
+
+	// نقشه‌ی generation را از entryهای قدیمی پاک می‌کند (امن: کف سراسری بالا می‌رود).
+	pruneTokenGenerations(firewallGenerationMaxAge)
 
 	settings := getFirewallSettings()
 	cutoff := time.Now().Add(-time.Duration(settings.ResetWindowHours) * time.Hour).Unix()

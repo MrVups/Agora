@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"crypto/md5"
 	"crypto/subtle"
 	"crypto/tls"
@@ -14,22 +13,20 @@ import (
 	"html/template"
 	"io"
 	"log"
-	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/user"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	_ "time/tzdata"
 	"unicode"
-	"unicode/utf8"
 
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/mattn/go-sqlite3"
@@ -76,7 +73,79 @@ var (
 	SUB_AGG_DB_MAX_OPEN_CONNS = envOrDefault("SUB_AGG_DB_MAX_OPEN_CONNS", "8")
 
 	BOT_INBOUND_FORMAT = envOrDefault("BOT_INBOUND_FORMAT", "plain")
+
+	// 📌 منبع IP کلاینت برای فایروال: legacy (پیش‌فرض، سازگار با نصب‌های موجود) | cf | xff_last
+	SUB_AGG_IP_SOURCE = envOrDefault("SUB_AGG_IP_SOURCE", "legacy")
+	// 📌 کاراکترهای اضافه‌ی مجاز در توکن ساب (پیش‌فرض هیچ؛ مثلاً "." برای توکن‌های JWT-مانند)
+	SUB_AGG_TOKEN_EXTRA_CHARS = os.Getenv("SUB_AGG_TOKEN_EXTRA_CHARS")
+	// 📌 میزبان‌های اضافه‌ی مجاز برای CSRF کنسول (host[:port]، جداشده با کاما) — اختیاری
+	SUB_AGG_ALLOWED_ORIGINS = os.Getenv("SUB_AGG_ALLOWED_ORIGINS")
 )
+
+// سقف اندازه‌ی بدنه‌ها (جلوگیری از OOM با پاسخ خراب/عظیم)
+const (
+	maxMotherLinkBody  = 8 << 20
+	maxSubUpstreamBody = 8 << 20
+	maxPGInfoBody      = 256 << 10
+	maxPGAdminBody     = 1 << 20
+	maxAdminFormBody   = 2 << 20
+)
+
+var errBodyTooLarge = fmt.Errorf("response body exceeds size limit")
+
+// readLimited حداکثر max بایت می‌خواند؛ بیش از آن یا خطای I/O ← error (هرگز بدنه‌ی ناقص برنمی‌گرداند).
+func readLimited(r io.Reader, max int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > max {
+		return nil, errBodyTooLarge
+	}
+	return data, nil
+}
+
+// isValidSubToken ساختار توکن ساب پاسارگارد را پیش از هر ثبت‌وقایع/تماس upstream بررسی می‌کند:
+// سگمنت اول ≤ ۵۱۲ نویسه از [A-Za-z0-9_-] به‌علاوه «.» (توکن‌های v3 پاسارگارد به شکل
+// <base64url>.<امضا> هستند) و کاراکترهای SUB_AGG_TOKEN_EXTRA_CHARS؛ نقطه نباید اول/آخر سگمنت
+// بیاید و «..» همیشه رد می‌شود. یک سگمنت دوم اختیاری (مثل client_type: clash، sing-box، links،
+// info) تا ۳۲ نویسه از [A-Za-z0-9_-]. هر نویسه‌ی غیر ASCII (مثل نیم‌فاصله‌ی ناشی از
+// کپی/پیست) رد می‌شود.
+func isValidSubToken(token string) bool {
+	if token == "" || len(token) > 512 || strings.Contains(token, "..") {
+		return false
+	}
+	segs := strings.Split(token, "/")
+	if len(segs) > 2 {
+		return false
+	}
+	okChar := func(c byte, first bool) bool {
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' {
+			return true
+		}
+		if !first {
+			return false
+		}
+		if c == '.' {
+			return true
+		}
+		return c > 32 && c < 127 && c != '/' && strings.IndexByte(SUB_AGG_TOKEN_EXTRA_CHARS, c) >= 0
+	}
+	for i, seg := range segs {
+		if seg == "" || (i == 1 && len(seg) > 32) {
+			return false
+		}
+		if seg[0] == '.' || seg[len(seg)-1] == '.' {
+			return false
+		}
+		for j := 0; j < len(seg); j++ {
+			if !okChar(seg[j], i == 0) {
+				return false
+			}
+		}
+	}
+	return true
+}
 
 func detectPanelType() string {
 	if PANEL_TYPE != "" {
@@ -135,6 +204,11 @@ func initDB() {
 	}
 	db.SetMaxOpenConns(maxConns)
 	db.SetMaxIdleConns(maxConns)
+
+	// sql.Open اتصال برقرار نمی‌کند؛ بدون Ping خطای دیتابیس تا اولین کوئری پنهان می‌ماند.
+	if err := db.Ping(); err != nil {
+		log.Fatalf("SQLite DB در دسترس نیست: %v", err)
+	}
 
 	// ============================================================
 	// SQLite Performance / Concurrency PRAGMA
@@ -213,10 +287,26 @@ func initDB() {
 			admin_burn_mode INTEGER NOT NULL DEFAULT 0
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_token_status_token ON token_status(token);`,
+
+		// ---- جدول تنظیمات موتور Z (cycle_end) ----
+		`CREATE TABLE IF NOT EXISTS cycle_settings (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL
+		);`,
+		`INSERT OR IGNORE INTO cycle_settings (key, value) VALUES
+			('shadow_mode', '0'),
+			('cycle_days', '30'),
+			('test_max_hours', '24'),
+			('test_username_prefix', ''),
+			('test_target_offset_days', '0'),
+			('test_fallback_include_all', '1');`,
 	}
 	for _, q := range queries {
 		if _, err := db.Exec(q); err != nil {
 			log.Printf("DB Init Table Error: %v", err)
+			if strings.HasPrefix(strings.TrimSpace(q), "CREATE TABLE") {
+				log.Fatalf("ساخت جدول حیاتی ناموفق بود؛ سرویس بدون دیتابیس سالم ادامه نمی‌دهد.")
+			}
 		}
 	}
 
@@ -236,6 +326,12 @@ func initDB() {
 	migrateMainLinksPoolingSchema()
 	migrateTokenStatusSchema()
 	migrateIPTrackingLogsSchema()
+
+	// 📌 ردیف‌های بدون فلگ و با last_active=0 (مثلاً حاصل نوشتن username بعد از GC) هرگز GC
+	// نمی‌شدند؛ آن‌ها را «به‌فرزندی» می‌گیریم تا بعد از دوره‌ی نگهداری قابل پاک‌سازی باشند.
+	if _, err := db.Exec(`UPDATE token_status SET last_active = strftime('%s','now') WHERE COALESCE(last_active, 0) = 0 AND is_suspicious = 0 AND admin_warn_mode = 0 AND admin_burn_mode = 0`); err != nil {
+		log.Printf("[DBMigration] adopt orphan token_status rows failed: %v", err)
+	}
 	seedOrMigrateAdminPassword()
 }
 
@@ -275,6 +371,10 @@ func migrateMainLinksPoolingSchema() {
 		{
 			name: "rotation_hours",
 			stmt: "ALTER TABLE main_links ADD COLUMN rotation_hours INTEGER NOT NULL DEFAULT 0",
+		},
+		{
+			name: "cycle_end",
+			stmt: "ALTER TABLE main_links ADD COLUMN cycle_end TEXT NOT NULL DEFAULT ''",
 		},
 	}
 
@@ -527,1384 +627,6 @@ func looksLikeHTMLResponse(body []byte, contentType string) bool {
 		strings.HasPrefix(trimmed, "<html")
 }
 
-// ============================================================
-// 📦 Sing-box JSON Compatibility Layer
-// پنل‌های PasarGuard/Marzban بر اساس User-Agent واقعی کلاینت (که این
-// aggregator عیناً به upstream پاس می‌دهد) فرمت پاسخ ساب‌اسکریپشن را
-// تغییر می‌دهند: برای sing-box و کلاینت‌های خانواده‌ی SagerNet
-// (SFA/SFI/SFD/SFM)، به‌جای لیست خط‌به‌خط لینک، یک کانفیگ کامل JSON
-// native سینگ‌باکس برمی‌گردانند. این بخش تشخیص می‌دهد پاسخ JSON است یا
-// نه و در صورت نیاز extraConfigs/هشدار ادمین/بلاک فایروال را به‌صورت
-// outbound معتبر سینگ‌باکس داخل همان JSON تزریق می‌کند.
-//
-// کاملاً مستقل از منطق امنیتی/فایروال (firewall.go دست‌نخورده می‌ماند)
-// و مستقل از هر تابع تله‌متری کلاینت (detectClientApp)؛ صرفاً یک لایه‌ی
-// HTTP response-formatting در همین فایل است.
-// ============================================================
-
-func looksLikeJSONResponse(body []byte, contentType string) bool {
-	if strings.Contains(strings.ToLower(contentType), "application/json") {
-		return true
-	}
-
-	trimmed := strings.TrimSpace(strings.TrimPrefix(string(body), "\xef\xbb\xbf"))
-	if trimmed == "" {
-		return false
-	}
-
-	return strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")
-}
-
-// decodeBase64Flexible چند حالت رایج base64 (استاندارد/URL-safe،
-// با/بدون padding) را امتحان می‌کند — برای payload های vmess و ss لازم است.
-func decodeBase64Flexible(s string) ([]byte, error) {
-	s = strings.TrimSpace(s)
-	variants := []*base64.Encoding{
-		base64.StdEncoding,
-		base64.URLEncoding,
-		base64.RawStdEncoding,
-		base64.RawURLEncoding,
-	}
-	var lastErr error
-	for _, enc := range variants {
-		decoded, err := enc.DecodeString(s)
-		if err == nil {
-			return decoded, nil
-		}
-		lastErr = err
-	}
-	return nil, lastErr
-}
-
-// toInt مقادیر عددی JSON را که ممکن است float64, string, یا int باشند
-// به int تبدیل می‌کند. توجه: این تابع دیگر برای اعتبارسنجی پورت یا هر
-// فیلد عددی حیاتی استفاده نمی‌شود (به‌جای آن toPortStrictFromJSON و
-// toNonNegativeIntStrict که رد کردن مقادیر نامعتبر را تضمین می‌کنند)،
-// و صرفاً برای سازگاری باقی نگه داشته شده است.
-func toInt(v interface{}) int {
-	switch t := v.(type) {
-	case float64:
-		return int(t)
-	case int:
-		return t
-	case string:
-		n, _ := strconv.Atoi(strings.TrimSpace(t))
-		return n
-	default:
-		return 0
-	}
-}
-
-// toBoolParam یک parser سخت‌گیرانه برای مقادیر بولی query-string است.
-// دقیقاً همین ۶ مقدار (case-sensitive، بدون نرمال‌سازی case) پذیرفته
-// می‌شوند: "1", "true", "yes" → true و "0", "false", "no" → false.
-// هر مقدار دیگری (شامل "TRUE"، "False"، "wat"، "2"، رشته‌ی خالی و...) خطا
-// برمی‌گرداند — دیگر هیچ مقداری silently به false coerce نمی‌شود. فقط
-// فضای خالی ابتدا/انتهای رشته trim می‌شود؛ case دست‌نخورده می‌ماند.
-func toBoolParam(v string) (bool, error) {
-	v = strings.TrimSpace(v)
-	switch v {
-	case "1", "true", "yes":
-		return true, nil
-	case "0", "false", "no":
-		return false, nil
-	default:
-		return false, fmt.Errorf("invalid boolean value: %q", v)
-	}
-}
-
-// validatePortRange فقط پورت‌های معتبر TCP/UDP (۱ تا ۶۵۵۳۵) را می‌پذیرد.
-func validatePortRange(port int) error {
-	if port < 1 || port > 65535 {
-		return fmt.Errorf("port out of range: %d", port)
-	}
-	return nil
-}
-
-// parseStrictPort یک رشته‌ی پورت را دقیقاً به یک عدد صحیح در بازه‌ی
-// معتبر تبدیل می‌کند. هیچ کوارس‌سازی/truncateی مجاز نیست: فقط ارقام
-// ۰-۹ پذیرفته می‌شوند (بدون علامت، بدون فاصله، بدون اعشار).
-func parseStrictPort(s string) (int, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0, fmt.Errorf("empty port")
-	}
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return 0, fmt.Errorf("non-numeric port: %q", s)
-		}
-	}
-	n, err := strconv.Atoi(s)
-	if err != nil {
-		return 0, err
-	}
-	if err := validatePortRange(n); err != nil {
-		return 0, err
-	}
-	return n, nil
-}
-
-// toPortStrictFromJSON یک مقدار JSON (float64 یا string، طبق رفتار
-// encoding/json روی اعداد) را به‌عنوان پورت اعتبارسنجی می‌کند. مقادیر
-// اعشاری غیرصحیح (مثل 443.5) یا خارج از بازه رد می‌شوند، نه truncate.
-func toPortStrictFromJSON(v interface{}) (int, error) {
-	switch t := v.(type) {
-	case float64:
-		if t != math.Trunc(t) {
-			return 0, fmt.Errorf("port is not an integer: %v", t)
-		}
-		n := int(t)
-		if err := validatePortRange(n); err != nil {
-			return 0, err
-		}
-		return n, nil
-	case string:
-		return parseStrictPort(t)
-	default:
-		return 0, fmt.Errorf("invalid port type: %T", v)
-	}
-}
-
-// toNonNegativeIntStrict برای فیلدهای عددی غیر-پورت (مثل vmess aid)
-// استفاده می‌شود: باید عدد صحیح و غیرمنفی باشد.
-func toNonNegativeIntStrict(v interface{}) (int, error) {
-	switch t := v.(type) {
-	case float64:
-		if t != math.Trunc(t) {
-			return 0, fmt.Errorf("not an integer: %v", t)
-		}
-		n := int(t)
-		if n < 0 {
-			return 0, fmt.Errorf("negative value: %d", n)
-		}
-		return n, nil
-	case string:
-		s := strings.TrimSpace(t)
-		n, err := strconv.Atoi(s)
-		if err != nil || n < 0 {
-			return 0, fmt.Errorf("invalid non-negative integer: %q", t)
-		}
-		return n, nil
-	default:
-		return 0, fmt.Errorf("invalid type: %T", v)
-	}
-}
-
-func splitHostPortFromURL(u *url.URL) (string, int, error) {
-	host := u.Hostname()
-	if host == "" {
-		return "", 0, fmt.Errorf("empty host")
-	}
-	portStr := u.Port()
-	if portStr == "" {
-		return "", 0, fmt.Errorf("empty port")
-	}
-	port, err := parseStrictPort(portStr)
-	if err != nil {
-		return "", 0, err
-	}
-	return host, port, nil
-}
-
-// hostPortWithDefault مشابه splitHostPortFromURL است، با این تفاوت که
-// اگر پورت در URI ذکر نشده باشد، از defaultPort استفاده می‌کند (برای
-// hysteria2 که طبق پروتکل پورت پیش‌فرض ۴۴۳ دارد). اگر پورت ذکر شده
-// باشد، همچنان دقیقاً و سخت‌گیرانه اعتبارسنجی می‌شود.
-func hostPortWithDefault(u *url.URL, defaultPort int) (string, int, error) {
-	host := u.Hostname()
-	if host == "" {
-		return "", 0, fmt.Errorf("empty host")
-	}
-	portStr := u.Port()
-	if portStr == "" {
-		if err := validatePortRange(defaultPort); err != nil {
-			return "", 0, fmt.Errorf("empty port and no valid default")
-		}
-		return host, defaultPort, nil
-	}
-	port, err := parseStrictPort(portStr)
-	if err != nil {
-		return "", 0, err
-	}
-	return host, port, nil
-}
-
-// buildTransportObject بر اساس پارامتر type (ws/grpc/http/h2) شیء
-// transport مشترک بین vless/vmess/trojan را می‌سازد. سخت‌گیرانه است:
-// اگر type صریحاً چیزی غیر از موارد پشتیبانی‌شده (یا خالی/tcp/raw که
-// معادل عدم وجود transport است) باشد، خطا برمی‌گرداند — هرگز به‌صورت
-// خاموش نادیده گرفته نمی‌شود.
-func buildTransportObject(q url.Values) (map[string]interface{}, error) {
-	netType := strings.ToLower(strings.TrimSpace(q.Get("type")))
-	switch netType {
-	case "":
-		return nil, nil
-	case "tcp", "raw":
-		// معادل صریح عدم وجود transport (پیش‌فرض سینگ‌باکس)؛ خطا نیست.
-		return nil, nil
-	case "ws":
-		t := map[string]interface{}{"type": "ws"}
-		if path := q.Get("path"); path != "" {
-			t["path"] = path
-		}
-		if host := q.Get("host"); host != "" {
-			t["headers"] = map[string]interface{}{"Host": host}
-		}
-		return t, nil
-	case "grpc":
-		t := map[string]interface{}{"type": "grpc"}
-		if sn := q.Get("serviceName"); sn != "" {
-			t["service_name"] = sn
-		}
-		return t, nil
-	case "http", "h2":
-		t := map[string]interface{}{"type": "http"}
-		if path := q.Get("path"); path != "" {
-			t["path"] = path
-		}
-		if host := q.Get("host"); host != "" {
-			t["host"] = []string{host}
-		}
-		return t, nil
-	default:
-		return nil, fmt.Errorf("unsupported transport type: %q", netType)
-	}
-}
-
-// uuidPattern فرمت canonical استاندارد UUID را اعتبارسنجی می‌کند
-// (8-4-4-4-12 hexadecimal، بدون محدودیت روی version/variant bits) —
-// طبق درخواست صریح، هر UUID معتبر پذیرفته می‌شود، نه فقط v4.
-var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-
-func isValidUUID(s string) bool {
-	return uuidPattern.MatchString(strings.TrimSpace(s))
-}
-
-// isValidRealityShortID طبق schema فعلی سینگ‌باکس، short_id باید یک رشته‌ی
-// hexadecimal با طول زوج و حداکثر ۱۶ کاراکتر باشد (رشته‌ی خالی هم مجاز
-// است و یعنی short_id مشخص نشده). هر مقدار دیگری (طول فرد، کاراکتر
-// غیر-hex، یا طول بیش از ۱۶) رد می‌شود.
-func isValidRealityShortID(s string) bool {
-	if len(s) > 16 || len(s)%2 != 0 {
-		return false
-	}
-	for _, c := range s {
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-			return false
-		}
-	}
-	return true
-}
-
-// isValidRealityPublicKey کلید عمومی X25519 مورد استفاده در Reality را
-// اعتبارسنجی می‌کند: باید base64 معتبر (استاندارد یا URL-safe، با یا
-// بدون padding) باشد که دقیقاً به ۳۲ بایت decode شود.
-func isValidRealityPublicKey(s string) bool {
-	decoded, err := decodeBase64Flexible(s)
-	if err != nil {
-		return false
-	}
-	return len(decoded) == 32
-}
-
-// vlessAllowedFlows: مقادیر مجاز فیلد "flow" طبق schema فعلی VLESS در
-// سینگ‌باکس (خانواده‌ی XTLS-Vision). "" یعنی flow صریحاً مشخص نشده.
-// هر مقدار دیگری صراحتاً رد می‌شود، نه silently پذیرفته.
-var vlessAllowedFlows = map[string]bool{
-	"":                 true,
-	"xtls-rprx-vision": true,
-}
-
-func buildVlessOutbound(rawURI, tag string) (map[string]interface{}, error) {
-	u, err := url.Parse(rawURI)
-	if err != nil {
-		return nil, err
-	}
-	if !strings.EqualFold(u.Scheme, "vless") {
-		return nil, fmt.Errorf("not a vless uri")
-	}
-	uuid := u.User.Username()
-	if !isValidUUID(uuid) {
-		return nil, fmt.Errorf("vless: invalid uuid: %q", uuid)
-	}
-	host, port, err := splitHostPortFromURL(u)
-	if err != nil {
-		return nil, fmt.Errorf("vless: %v", err)
-	}
-	// 📌 Query Parsing سخت‌گیرانه: u.Query() خطای percent-encoding نامعتبر
-	// را silently نادیده می‌گیرد. اینجا صراحتاً با ParseQuery چک می‌شود.
-	q, err := url.ParseQuery(u.RawQuery)
-	if err != nil {
-		return nil, fmt.Errorf("vless: invalid query parameters: %v", err)
-	}
-
-	out := map[string]interface{}{
-		"type":        "vless",
-		"tag":         tag,
-		"server":      host,
-		"server_port": port,
-		"uuid":        uuid,
-	}
-	flow := q.Get("flow")
-	if !vlessAllowedFlows[flow] {
-		return nil, fmt.Errorf("vless: unsupported flow: %q", flow)
-	}
-	if flow != "" {
-		out["flow"] = flow
-	}
-
-	security := strings.ToLower(strings.TrimSpace(q.Get("security")))
-	switch security {
-	case "", "none":
-		// بدون tls
-	case "tls", "reality":
-		tlsObj := map[string]interface{}{"enabled": true}
-		if sni := q.Get("sni"); sni != "" {
-			tlsObj["server_name"] = sni
-		}
-		// 📌 پارامتر بولی allowInsecure فقط وقتی صراحتاً در query موجود
-		// باشد بررسی می‌شود (غیاب آن یعنی false ساکت، بدون خطا)؛ اما اگر
-		// موجود باشد و مقدارش با toBoolParam سخت‌گیرانه مطابقت نداشته
-		// باشد (مثلاً "TRUE" یا "wat")، کل تبدیل خطا می‌دهد.
-		if raw, present := q["allowInsecure"]; present {
-			insecureVal, err := toBoolParam(raw[0])
-			if err != nil {
-				return nil, fmt.Errorf("vless: allowInsecure: %v", err)
-			}
-			if insecureVal {
-				tlsObj["insecure"] = true
-			}
-		}
-		if fp := q.Get("fp"); fp != "" {
-			tlsObj["utls"] = map[string]interface{}{"enabled": true, "fingerprint": fp}
-		}
-		if alpnRaw := q.Get("alpn"); alpnRaw != "" {
-			var alpnList []string
-			for _, a := range strings.Split(alpnRaw, ",") {
-				a = strings.TrimSpace(a)
-				if a != "" {
-					alpnList = append(alpnList, a)
-				}
-			}
-			if len(alpnList) > 0 {
-				tlsObj["alpn"] = alpnList
-			}
-		}
-		if security == "reality" {
-			// 📌 Reality بدون pbk (public_key) یا sid (short_id) یک outbound
-			// ساختاراً ناقص و غیرقابل‌اتصال تولید می‌کند — طبق الزام صریح،
-			// این دو فیلد برای reality اجباری‌اند، نه اختیاری.
-			pbk := q.Get("pbk")
-			if pbk == "" {
-				return nil, fmt.Errorf("vless: reality requires non-empty pbk (public_key)")
-			}
-			if !isValidRealityPublicKey(pbk) {
-				return nil, fmt.Errorf("vless: reality: invalid public_key (pbk): %q", pbk)
-			}
-			sid, hasSid := q["sid"]
-			if !hasSid || len(sid) == 0 {
-				return nil, fmt.Errorf("vless: reality requires sid (short_id) parameter")
-			}
-			if !isValidRealityShortID(sid[0]) {
-				return nil, fmt.Errorf("vless: reality: invalid short_id (sid): %q", sid[0])
-			}
-			reality := map[string]interface{}{
-				"enabled":    true,
-				"public_key": pbk,
-				"short_id":   sid[0],
-			}
-			tlsObj["reality"] = reality
-		}
-		out["tls"] = tlsObj
-	default:
-		return nil, fmt.Errorf("vless: unsupported security type: %q", security)
-	}
-
-	transport, err := buildTransportObject(q)
-	if err != nil {
-		return nil, fmt.Errorf("vless: %v", err)
-	}
-	if transport != nil {
-		out["transport"] = transport
-	}
-
-	return out, nil
-}
-
-// vmessSecurityMethods مقادیر مجاز فیلد "scy" در vmess JSON. هر مقدار
-// دیگری صراحتاً خطا برمی‌گرداند (نه silently ignore).
-var vmessSecurityMethods = map[string]bool{
-	"":                       true,
-	"auto":                   true,
-	"aes-128-gcm":            true,
-	"chacha20-poly1305":      true,
-	"chacha20-ietf-poly1305": true,
-	"none":                   true,
-	"zero":                   true,
-}
-
-// vmessStringField یک فیلد اختیاری VMess را می‌خواند: اگر کلید اصلاً وجود
-// نداشته باشد رشته‌ی خالی برمی‌گرداند (بدون خطا)؛ اگر وجود دارد ولی نوعش
-// string نیست، خطا برمی‌گرداند — هرگز silently به مقدار پیش‌فرض تبدیل نمی‌شود.
-func vmessStringField(m map[string]interface{}, key string) (string, error) {
-	raw, exists := m[key]
-	if !exists {
-		return "", nil
-	}
-	s, isStr := raw.(string)
-	if !isStr {
-		return "", fmt.Errorf("field %q has wrong type: %T (expected string)", key, raw)
-	}
-	return s, nil
-}
-
-func buildVmessOutbound(rawURI, tag string) (map[string]interface{}, error) {
-	if !strings.HasPrefix(strings.ToLower(rawURI), "vmess://") {
-		return nil, fmt.Errorf("not a vmess uri")
-	}
-	payload := rawURI[len("vmess://"):]
-	if idx := strings.Index(payload, "#"); idx != -1 {
-		payload = payload[:idx]
-	}
-	decoded, err := decodeBase64Flexible(payload)
-	if err != nil {
-		return nil, fmt.Errorf("vmess: base64 decode failed: %v", err)
-	}
-	var m map[string]interface{}
-	if err := json.Unmarshal(decoded, &m); err != nil {
-		return nil, fmt.Errorf("vmess: json decode failed: %v", err)
-	}
-
-	// 📌 هر فیلد رشته‌ای صراحتاً با type assertion چک می‌شود؛ اگر کلید با
-	// نوع اشتباه وجود داشته باشد (مثلاً "scy": 123)، کل تبدیل خطا می‌دهد —
-	// هرگز silently به مقدار پیش‌فرض/خالی reinterpret نمی‌شود.
-	host, err := vmessStringField(m, "add")
-	if err != nil {
-		return nil, fmt.Errorf("vmess: add: %v", err)
-	}
-	host = strings.TrimSpace(host)
-	if host == "" {
-		return nil, fmt.Errorf("vmess: empty host")
-	}
-
-	idVal, err := vmessStringField(m, "id")
-	if err != nil {
-		return nil, fmt.Errorf("vmess: id: %v", err)
-	}
-	idVal = strings.TrimSpace(idVal)
-	if !isValidUUID(idVal) {
-		return nil, fmt.Errorf("vmess: invalid uuid/id: %q", idVal)
-	}
-
-	portVal, err := toPortStrictFromJSON(m["port"])
-	if err != nil {
-		return nil, fmt.Errorf("vmess: invalid port: %v", err)
-	}
-
-	security, err := vmessStringField(m, "scy")
-	if err != nil {
-		return nil, fmt.Errorf("vmess: scy: %v", err)
-	}
-	security = strings.ToLower(strings.TrimSpace(security))
-	if !vmessSecurityMethods[security] {
-		return nil, fmt.Errorf("vmess: unsupported security method: %q", security)
-	}
-	if security == "" {
-		security = "auto"
-	}
-
-	out := map[string]interface{}{
-		"type":        "vmess",
-		"tag":         tag,
-		"server":      host,
-		"server_port": portVal,
-		"uuid":        idVal,
-		"security":    security,
-	}
-	if aidRaw, ok := m["aid"]; ok {
-		aidVal, err := toNonNegativeIntStrict(aidRaw)
-		if err != nil {
-			return nil, fmt.Errorf("vmess: invalid aid: %v", err)
-		}
-		out["alter_id"] = aidVal
-	}
-
-	netType, err := vmessStringField(m, "net")
-	if err != nil {
-		return nil, fmt.Errorf("vmess: net: %v", err)
-	}
-	path, err := vmessStringField(m, "path")
-	if err != nil {
-		return nil, fmt.Errorf("vmess: path: %v", err)
-	}
-	hostHeader, err := vmessStringField(m, "host")
-	if err != nil {
-		return nil, fmt.Errorf("vmess: host: %v", err)
-	}
-	q := url.Values{}
-	if netType != "" {
-		q.Set("type", netType)
-	}
-	// 📌 معنای فیلد "path" وابسته به نوع transport است: برای ws/http همان
-	// مسیر HTTP است، ولی برای net=grpc طبق قرارداد رایج vmess JSON (که
-	// generatorهای اشتراک از آن استفاده می‌کنند)، "path" در واقع
-	// serviceName گرفته‌شده‌است، نه یک path واقعی. نگاشت اشتباه به "path"
-	// باعث می‌شد buildTransportObject این مقدار را برای grpc اصلاً
-	// نبیند (چون grpc دنبال کلید serviceName می‌گردد) و serviceName
-	// silently گم شود.
-	if path != "" {
-		if strings.EqualFold(netType, "grpc") {
-			q.Set("serviceName", path)
-		} else {
-			q.Set("path", path)
-		}
-	}
-	if hostHeader != "" {
-		q.Set("host", hostHeader)
-	}
-	transport, err := buildTransportObject(q)
-	if err != nil {
-		return nil, fmt.Errorf("vmess: %v", err)
-	}
-	if transport != nil {
-		out["transport"] = transport
-	}
-
-	tlsVal, err := vmessStringField(m, "tls")
-	if err != nil {
-		return nil, fmt.Errorf("vmess: tls: %v", err)
-	}
-	tlsVal = strings.ToLower(strings.TrimSpace(tlsVal))
-	switch tlsVal {
-	case "", "none":
-		// بدون tls
-	case "tls":
-		sni, err := vmessStringField(m, "sni")
-		if err != nil {
-			return nil, fmt.Errorf("vmess: sni: %v", err)
-		}
-		tlsObj := map[string]interface{}{"enabled": true}
-		if sni != "" {
-			tlsObj["server_name"] = sni
-		}
-		// 📌 fp (uTLS fingerprint) و alpn: فیلدهای رایج در vmess JSON که
-		// generatorهای اشتراک اضافه می‌کنند. طبق الزام صریح، این پارامترها
-		// باید faithfully به schema سینگ‌باکس نگاشت شوند، نه silently drop.
-		fp, err := vmessStringField(m, "fp")
-		if err != nil {
-			return nil, fmt.Errorf("vmess: fp: %v", err)
-		}
-		if fp != "" {
-			tlsObj["utls"] = map[string]interface{}{"enabled": true, "fingerprint": fp}
-		}
-		alpnRaw, err := vmessStringField(m, "alpn")
-		if err != nil {
-			return nil, fmt.Errorf("vmess: alpn: %v", err)
-		}
-		if alpnRaw != "" {
-			var alpnList []string
-			for _, a := range strings.Split(alpnRaw, ",") {
-				a = strings.TrimSpace(a)
-				if a != "" {
-					alpnList = append(alpnList, a)
-				}
-			}
-			if len(alpnList) > 0 {
-				tlsObj["alpn"] = alpnList
-			}
-		}
-		// 📌 insecure: بعضی generatorها این را به‌صورت رشته‌ی بولی ("0"/"1"/
-		// "true"/"false"/...) در vmess JSON قرار می‌دهند. اگر کلید وجود
-		// نداشته باشد صرفاً نادیده گرفته می‌شود؛ اگر وجود داشته باشد باید
-		// دقیقاً با toBoolParam سخت‌گیرانه معتبر باشد وگرنه خطا.
-		insecureRaw, err := vmessStringField(m, "insecure")
-		if err != nil {
-			return nil, fmt.Errorf("vmess: insecure: %v", err)
-		}
-		if insecureRaw != "" {
-			insecureVal, err := toBoolParam(insecureRaw)
-			if err != nil {
-				return nil, fmt.Errorf("vmess: insecure: %v", err)
-			}
-			if insecureVal {
-				tlsObj["insecure"] = true
-			}
-		}
-		out["tls"] = tlsObj
-	default:
-		return nil, fmt.Errorf("vmess: unsupported tls value: %q", tlsVal)
-	}
-
-	return out, nil
-}
-
-func buildTrojanOutbound(rawURI, tag string) (map[string]interface{}, error) {
-	u, err := url.Parse(rawURI)
-	if err != nil {
-		return nil, err
-	}
-	if !strings.EqualFold(u.Scheme, "trojan") {
-		return nil, fmt.Errorf("not a trojan uri")
-	}
-	password := u.User.Username()
-	if password == "" {
-		return nil, fmt.Errorf("trojan: empty password")
-	}
-	host, port, err := splitHostPortFromURL(u)
-	if err != nil {
-		return nil, fmt.Errorf("trojan: %v", err)
-	}
-	q, err := url.ParseQuery(u.RawQuery)
-	if err != nil {
-		return nil, fmt.Errorf("trojan: invalid query parameters: %v", err)
-	}
-
-	security := strings.ToLower(strings.TrimSpace(q.Get("security")))
-	if security != "" && security != "tls" {
-		return nil, fmt.Errorf("trojan: unsupported security type: %q", security)
-	}
-
-	tlsObj := map[string]interface{}{"enabled": true}
-	if sni := q.Get("sni"); sni != "" {
-		tlsObj["server_name"] = sni
-	}
-	if raw, present := q["allowInsecure"]; present {
-		insecureVal, err := toBoolParam(raw[0])
-		if err != nil {
-			return nil, fmt.Errorf("trojan: allowInsecure: %v", err)
-		}
-		if insecureVal {
-			tlsObj["insecure"] = true
-		}
-	}
-
-	out := map[string]interface{}{
-		"type":        "trojan",
-		"tag":         tag,
-		"server":      host,
-		"server_port": port,
-		"password":    password,
-		"tls":         tlsObj,
-	}
-	transport, err := buildTransportObject(q)
-	if err != nil {
-		return nil, fmt.Errorf("trojan: %v", err)
-	}
-	if transport != nil {
-		out["transport"] = transport
-	}
-	return out, nil
-}
-
-// buildShadowsocksOutbound هر دو فرمت رایج ss:// را دقیق و بدون
-// اشتباه‌گرفتن با یکدیگر پشتیبانی می‌کند:
-//   - SIP002: ss://BASE64(method:password)@host:port  یا
-//     ss://method:password@host:port (userinfo خام، با percent-encoding
-//     احتمالی روی پسورد)
-//   - Legacy تمام-base64: ss://BASE64(method:password@host:port)
-//
-// تشخیص بین این دو صرفاً بر اساس وجود یک '@' واقعی (literal) در متن خام
-// بعد از ss:// است؛ اگر '@' وجود دارد یعنی فرم مدرن (SIP002)، وگرنه
-// فرم قدیمی. پارامتر plugin پشتیبانی نمی‌شود و باعث خطا (نه drop خاموش)
-// می‌شود تا معنای واقعی نود هرگز به‌اشتباه نمایش داده نشود.
-// ssAllowedMethods: روش‌های رمزنگاری پشتیبانی‌شده توسط shadowsocks outbound
-// سینگ‌باکس (schema فعلی پروژه). هر روش دیگری صراحتاً رد می‌شود.
-var ssAllowedMethods = map[string]bool{
-	"aes-128-gcm":                   true,
-	"aes-192-gcm":                   true,
-	"aes-256-gcm":                   true,
-	"chacha20-ietf-poly1305":        true,
-	"xchacha20-ietf-poly1305":       true,
-	"2022-blake3-aes-128-gcm":       true,
-	"2022-blake3-aes-256-gcm":       true,
-	"2022-blake3-chacha20-poly1305": true,
-	"none":                          true,
-}
-
-func buildShadowsocksOutbound(rawURI, tag string) (map[string]interface{}, error) {
-	if !strings.HasPrefix(strings.ToLower(rawURI), "ss://") {
-		return nil, fmt.Errorf("not a shadowsocks uri")
-	}
-	rest := rawURI[len("ss://"):]
-
-	if idx := strings.Index(rest, "#"); idx != -1 {
-		rest = rest[:idx]
-	}
-
-	var rawQuery string
-	if idx := strings.Index(rest, "?"); idx != -1 {
-		rawQuery = rest[idx+1:]
-		rest = rest[:idx]
-	}
-
-	if rawQuery != "" {
-		q, err := url.ParseQuery(rawQuery)
-		if err != nil {
-			return nil, fmt.Errorf("ss: invalid query parameters: %v", err)
-		}
-		if plugin := q.Get("plugin"); plugin != "" {
-			return nil, fmt.Errorf("ss: unsupported plugin parameter: %q", plugin)
-		}
-	}
-
-	var method, password, hostPort string
-
-	// 📌 تشخیص فرمت (SIP002 مدرن در برابر legacy تمام-base64) صرفاً بر
-	// اساس وجود یک '@' literal در رشته‌ی خام (قبل از هر گونه trim) است —
-	// دقیقاً همان‌طور که قبلاً بود. تفاوت کلیدی: دیگر هیچ‌جا قبل از تشخیص
-	// فرمت و decode، بر اساس '/' truncate نمی‌کنیم؛ '/' یک کاراکتر معتبر
-	// Base64 است و می‌تواند داخل payload رمزنگاری‌شده (چه userinfo در فرم
-	// مدرن، چه کل payload در فرم legacy) ظاهر شود.
-	if atIdx := strings.LastIndex(rest, "@"); atIdx != -1 {
-		// فرم مدرن SIP002: userinfo قبل از @، host:port[/path] بعد از آن.
-		// trailing path (اگر باشد) فقط از قسمت بعد از @ حذف می‌شود — نه از
-		// userinfo، چون '/' آنجا می‌تواند بخشی معتبر از base64 باشد.
-		userInfoRaw := rest[:atIdx]
-		afterAt := rest[atIdx+1:]
-		if idx := strings.Index(afterAt, "/"); idx != -1 {
-			afterAt = afterAt[:idx]
-		}
-		hostPort = afterAt
-		if hostPort == "" {
-			return nil, fmt.Errorf("ss: empty host:port")
-		}
-
-		userInfoDecoded, decErr := url.QueryUnescape(userInfoRaw)
-		if decErr != nil {
-			// 📌 خطای percent-encoding نامعتبر در userinfo دیگر silently
-			// نادیده گرفته نمی‌شود (قبلاً fallback به رشته‌ی خام می‌کرد) —
-			// طبق الزام صریح، این یک شکست atomic است.
-			return nil, fmt.Errorf("ss: invalid percent-encoding in userinfo: %v", decErr)
-		}
-
-		if strings.Contains(userInfoDecoded, ":") {
-			// userinfo خام "method:password" (بدون base64)
-			parts := strings.SplitN(userInfoDecoded, ":", 2)
-			method, password = parts[0], parts[1]
-		} else {
-			// userinfo به‌صورت base64(method:password) طبق SIP002
-			decoded, err := decodeBase64Flexible(userInfoRaw)
-			if err != nil {
-				return nil, fmt.Errorf("ss: base64 userinfo decode failed: %v", err)
-			}
-			mp := strings.SplitN(string(decoded), ":", 2)
-			if len(mp) != 2 {
-				return nil, fmt.Errorf("ss: invalid decoded method:password")
-			}
-			method, password = mp[0], mp[1]
-		}
-	} else {
-		// فرم قدیمی: کل payload (شامل هر '/' احتمالی) به‌صورت کامل و
-		// بدون هیچ truncation قبل از decode پردازش می‌شود.
-		decoded, err := decodeBase64Flexible(rest)
-		if err != nil {
-			return nil, fmt.Errorf("ss: legacy base64 decode failed: %v", err)
-		}
-		full := string(decoded)
-		atIdx2 := strings.LastIndex(full, "@")
-		if atIdx2 == -1 {
-			return nil, fmt.Errorf("ss: legacy payload missing '@'")
-		}
-		methodPass := full[:atIdx2]
-		hostPort = full[atIdx2+1:]
-		mp := strings.SplitN(methodPass, ":", 2)
-		if len(mp) != 2 {
-			return nil, fmt.Errorf("ss: invalid legacy method:password")
-		}
-		method, password = mp[0], mp[1]
-	}
-
-	if method == "" || password == "" {
-		return nil, fmt.Errorf("ss: empty method or password")
-	}
-	if !ssAllowedMethods[strings.ToLower(method)] {
-		return nil, fmt.Errorf("ss: unsupported method: %q", method)
-	}
-
-	host, portStr, err := net.SplitHostPort(hostPort)
-	if err != nil {
-		return nil, fmt.Errorf("ss: invalid host:port: %v", err)
-	}
-	if host == "" {
-		return nil, fmt.Errorf("ss: empty host")
-	}
-	port, err := parseStrictPort(portStr)
-	if err != nil {
-		return nil, fmt.Errorf("ss: %v", err)
-	}
-
-	return map[string]interface{}{
-		"type":        "shadowsocks",
-		"tag":         tag,
-		"server":      host,
-		"server_port": port,
-		"method":      strings.ToLower(method),
-		"password":    password,
-	}, nil
-}
-
-// buildHysteria2Outbound کل بخش auth قبل از @ را (نه فقط username) به‌عنوان
-// password در نظر می‌گیرد — اگر userinfo شامل ":" باشد (مثلاً user:pass)،
-// هر دو بخش با ":" دوباره ترکیب می‌شوند تا هیچ بخشی از اطلاعات احراز هویت
-// گم نشود. اگر پورت در URI ذکر نشده باشد، از پورت پیش‌فرض پروتکل (۴۴۳)
-// استفاده می‌شود؛ اگر ذکر شده باشد، باز هم سخت‌گیرانه اعتبارسنجی می‌شود.
-func buildHysteria2Outbound(rawURI, tag string) (map[string]interface{}, error) {
-	u, err := url.Parse(rawURI)
-	if err != nil {
-		return nil, err
-	}
-	if !strings.EqualFold(u.Scheme, "hysteria2") && !strings.EqualFold(u.Scheme, "hy2") {
-		return nil, fmt.Errorf("not a hysteria2 uri")
-	}
-	if u.User == nil {
-		return nil, fmt.Errorf("hysteria2: missing auth")
-	}
-	auth := u.User.Username()
-	if pass, hasPass := u.User.Password(); hasPass {
-		auth = auth + ":" + pass
-	}
-	if auth == "" {
-		return nil, fmt.Errorf("hysteria2: empty auth")
-	}
-
-	host, port, err := hostPortWithDefault(u, 443)
-	if err != nil {
-		return nil, fmt.Errorf("hysteria2: %v", err)
-	}
-	q, err := url.ParseQuery(u.RawQuery)
-	if err != nil {
-		return nil, fmt.Errorf("hysteria2: invalid query parameters: %v", err)
-	}
-
-	tlsObj := map[string]interface{}{"enabled": true}
-	if sni := q.Get("sni"); sni != "" {
-		tlsObj["server_name"] = sni
-	}
-	if insecureRaw := q.Get("insecure"); insecureRaw != "" {
-		insecureVal, err := toBoolParam(insecureRaw)
-		if err != nil {
-			return nil, fmt.Errorf("hysteria2: insecure: %v", err)
-		}
-		tlsObj["insecure"] = insecureVal
-	}
-	if alpnRaw := q.Get("alpn"); alpnRaw != "" {
-		var alpnList []string
-		for _, a := range strings.Split(alpnRaw, ",") {
-			a = strings.TrimSpace(a)
-			if a != "" {
-				alpnList = append(alpnList, a)
-			}
-		}
-		if len(alpnList) > 0 {
-			tlsObj["alpn"] = alpnList
-		}
-	}
-	// 📌 pinSHA256 (پین کردن گواهی سرور بر اساس هش SHA256): schema فعلی
-	// سینگ‌باکس (option/tls.go) هیچ فیلد معادلی برای این نوع pinning در
-	// tls خروجی ندارد (فقط server_name/insecure/alpn/certificate/ech/
-	// reality/utls پشتیبانی می‌شوند). طبق الزام صریح «map کامل یا خطا»،
-	// چون معادل صادقانه‌ای وجود ندارد، این پارامتر با خطا رد می‌شود —
-	// silently نادیده گرفته نمی‌شود.
-	if pinRaw := q.Get("pinSHA256"); pinRaw != "" {
-		return nil, fmt.Errorf("hysteria2: pinSHA256 is not representable in the target sing-box schema")
-	}
-	// 📌 ech: طبق قرارداد رایج لینک‌های hysteria2 (v2rayN/NekoBox و مشابه)،
-	// مقدار پارامتر ech حاوی ECHConfigList به‌صورت base64 است. این مستقیماً
-	// به فیلد رسمی سینگ‌باکس tls.ech.config نگاشت می‌شود
-	// (option/tls.go: OutboundECHOptions.Config). اگر decode base64 آن
-	// ناموفق باشد، خطا برمی‌گردد نه silently ignore.
-	if echRaw := q.Get("ech"); echRaw != "" {
-		if _, err := decodeBase64Flexible(echRaw); err != nil {
-			return nil, fmt.Errorf("hysteria2: invalid ech config (expected base64 ECHConfigList): %v", err)
-		}
-		tlsObj["ech"] = map[string]interface{}{
-			"enabled": true,
-			"config":  []string{echRaw},
-		}
-	}
-
-	out := map[string]interface{}{
-		"type":        "hysteria2",
-		"tag":         tag,
-		"server":      host,
-		"server_port": port,
-		"password":    auth,
-		"tls":         tlsObj,
-	}
-
-	// 📌 obfs: طبق schema فعلی هدف (سینگ‌باکس Hysteria2)، تنها نوع obfs
-	// پشتیبانی‌شده "salamander" است. هر مقدار دیگری صراحتاً رد می‌شود —
-	// نه silently به یک outbound با obfs غیرمعتبر تبدیل می‌شود.
-	obfsType := q.Get("obfs")
-	obfsPass := q.Get("obfs-password")
-	switch obfsType {
-	case "":
-		if obfsPass != "" {
-			// obfs-password بدون obfs یک پارامتر معنادار است که silently
-			// drop نمی‌شود.
-			return nil, fmt.Errorf("hysteria2: obfs-password supplied without obfs type")
-		}
-	case "salamander":
-		obfs := map[string]interface{}{"type": obfsType}
-		if obfsPass != "" {
-			obfs["password"] = obfsPass
-		}
-		out["obfs"] = obfs
-	default:
-		return nil, fmt.Errorf("hysteria2: unsupported obfs type: %q", obfsType)
-	}
-
-	return out, nil
-}
-
-// buildWireGuardOutbound
-// ⚠️ فرمت wireguard:// استاندارد رسمی ندارد؛ این رایج‌ترین قرارداد
-// اکوسیستم است. اگر لینک‌های واقعی پروژه فرمت دیگری دارند، ممکن است
-// نیاز به تنظیم جزئی بعد از دیدن یک نمونه‌ی واقعی باشد.
-// wgValidateAddress یک آیتم مقدار address (CIDR مثل "10.0.0.2/32" یا
-// "fd00::2/128") را اعتبارسنجی می‌کند. طبق schema فعلی هدف سینگ‌باکس،
-// local_address باید CIDR notation معتبر باشد؛ یک IP بدون prefix هم
-// پذیرفته می‌شود (سینگ‌باکس خودش /32 یا /128 را فرض می‌کند).
-func wgValidateAddress(a string) (string, error) {
-	a = strings.TrimSpace(a)
-	if a == "" {
-		return "", fmt.Errorf("empty address entry")
-	}
-	if strings.Contains(a, "/") {
-		if _, _, err := net.ParseCIDR(a); err != nil {
-			return "", fmt.Errorf("invalid CIDR %q: %v", a, err)
-		}
-		return a, nil
-	}
-	if net.ParseIP(a) == nil {
-		return "", fmt.Errorf("invalid IP address %q", a)
-	}
-	return a, nil
-}
-
-func buildWireGuardOutbound(rawURI, tag string) (map[string]interface{}, error) {
-	u, err := url.Parse(rawURI)
-	if err != nil {
-		return nil, err
-	}
-	if !strings.EqualFold(u.Scheme, "wireguard") && !strings.EqualFold(u.Scheme, "wg") {
-		return nil, fmt.Errorf("not a wireguard uri")
-	}
-	privateKey := u.User.Username()
-	if privateKey == "" {
-		return nil, fmt.Errorf("wireguard: missing private key")
-	}
-	host, port, err := splitHostPortFromURL(u)
-	if err != nil {
-		return nil, fmt.Errorf("wireguard: %v", err)
-	}
-	q, err := url.ParseQuery(u.RawQuery)
-	if err != nil {
-		return nil, fmt.Errorf("wireguard: invalid query parameters: %v", err)
-	}
-
-	publicKey := q.Get("publickey")
-	if publicKey == "" {
-		return nil, fmt.Errorf("wireguard: missing publickey")
-	}
-
-	out := map[string]interface{}{
-		"type":            "wireguard",
-		"tag":             tag,
-		"server":          host,
-		"server_port":     port,
-		"private_key":     privateKey,
-		"peer_public_key": publicKey,
-	}
-
-	if psk := q.Get("presharedkey"); psk != "" {
-		out["pre_shared_key"] = psk
-	}
-
-	// 📌 address/local_address اجباری است: طبق schema هدف، بدون آن یک
-	// WireGuard outbound ساختاراً ناقص و غیرقابل‌اتصال تولید می‌شود.
-	// مقدار نامعتبر/غیرقابل‌پردازش (نه فقط خالی) باید خطا ایجاد کند.
-	addr := q.Get("address")
-	if addr == "" {
-		return nil, fmt.Errorf("wireguard: missing address")
-	}
-	var addrs []string
-	for _, a := range strings.Split(addr, ",") {
-		validated, err := wgValidateAddress(a)
-		if err != nil {
-			return nil, fmt.Errorf("wireguard: address: %v", err)
-		}
-		addrs = append(addrs, validated)
-	}
-	if len(addrs) == 0 {
-		return nil, fmt.Errorf("wireguard: address resolved to no valid entries")
-	}
-	out["local_address"] = addrs
-
-	if mtuRaw := q.Get("mtu"); mtuRaw != "" {
-		n, err := strconv.Atoi(strings.TrimSpace(mtuRaw))
-		if err != nil || n <= 0 {
-			return nil, fmt.Errorf("wireguard: invalid mtu: %q", mtuRaw)
-		}
-		out["mtu"] = n
-	}
-	if reserved := q.Get("reserved"); reserved != "" {
-		var nums []int
-		for _, rv := range strings.Split(reserved, ",") {
-			rv = strings.TrimSpace(rv)
-			if rv == "" {
-				return nil, fmt.Errorf("wireguard: invalid reserved entry (empty)")
-			}
-			n, err := strconv.Atoi(rv)
-			if err != nil || n < 0 || n > 255 {
-				return nil, fmt.Errorf("wireguard: invalid reserved entry: %q", rv)
-			}
-			nums = append(nums, n)
-		}
-		out["reserved"] = nums
-	}
-
-	return out, nil
-}
-
-// convertURIToSingBoxOutbound دیسپچر مرکزی: بر اساس scheme، یکی از توابع
-// build* را صدا می‌زند. هر خطای برگشتی از این تابع باعث fail-safe کامل
-// عملیات تزریق می‌شود (نه skip آن یک آیتم).
-func convertURIToSingBoxOutbound(uri, tag string) (map[string]interface{}, error) {
-	lower := strings.ToLower(strings.TrimSpace(uri))
-	switch {
-	case strings.HasPrefix(lower, "vless://"):
-		return buildVlessOutbound(uri, tag)
-	case strings.HasPrefix(lower, "vmess://"):
-		return buildVmessOutbound(uri, tag)
-	case strings.HasPrefix(lower, "trojan://"):
-		return buildTrojanOutbound(uri, tag)
-	case strings.HasPrefix(lower, "ss://"):
-		return buildShadowsocksOutbound(uri, tag)
-	case strings.HasPrefix(lower, "hysteria2://"), strings.HasPrefix(lower, "hy2://"):
-		return buildHysteria2Outbound(uri, tag)
-	case strings.HasPrefix(lower, "wireguard://"), strings.HasPrefix(lower, "wg://"):
-		return buildWireGuardOutbound(uri, tag)
-	default:
-		return nil, fmt.Errorf("unsupported scheme for sing-box conversion: %q", uri)
-	}
-}
-
-// injectExtraIntoSingBoxJSON تنها محل تزریق extraConfigs/هشدار داخل
-// JSON نیتیو سینگ‌باکس است.
-//
-// طراحی دو-فازی سخت‌گیرانه:
-//   - فاز ۱ (Validate): parse کامل JSON، اعتبارسنجی ساختار root/outbounds،
-//     اعتبارسنجی تمام outboundهای موجود (type assertion صریح روی هر عضو،
-//     نه صرفاً روی گروه هدف)، جمع‌آوری تگ‌های موجود، اعتبارسنجی و تبدیل
-//     تمام URIهای اضافی/هشدار، تولید تگ‌های جدید، و تشخیص هر نوع تصادم
-//     تگ. هیچ mutation‌ای در این فاز رخ نمی‌دهد.
-//   - فاز ۲ (Mutate): فقط بعد از موفقیت کامل فاز ۱، آرایه‌ی outbounds
-//     نهایی ساخته و گروه selector/urltest هدف (در صورت وجود) به‌روزرسانی
-//     می‌شود.
-//
-// Atomic Fail-Safe: هر شکستی در هر مرحله (parse، ساختار نامعتبر، assertion
-// ناموفق، URI نامعتبر، تصادم تگ، marshal ناموفق، یا panic) دقیقاً باعث
-// (nil, false) می‌شود — هرگز یک JSON نیمه‌تغییریافته برگردانده نمی‌شود و
-// هرگز یک URI نامعتبر به‌سادگی skip نمی‌شود؛ کل عملیات fail-closed است.
-// collectOutboundTagReferences تمام فیلدهای شناخته‌شده‌ی سینگ‌باکس که به یک
-// تگ outbound ارجاع می‌دهند را به‌صورت بازگشتی در سراسر سند JSON جمع‌آوری
-// می‌کند: "outbound" (مثلاً route.rules[*].outbound)، "detour" (در هر
-// outbound یا endpoint که می‌تواند از طریق outbound دیگری تونل بزند)،
-// "final" (مثلاً route.final)، "default" (پیش‌فرض یک گروه selector)، و هر
-// آرایه‌ی رشته‌ای تحت کلید "outbounds" (اعضای selector/urltest). طبق الزام
-// صریح، شناخت صریح فیلدهای سینگ‌باکس ترجیح دارد بر تفسیر هر رشته‌ی
-// دلخواه به‌عنوان reference؛ اگر schema های آینده فیلد جدیدی اضافه کنند،
-// باید اینجا اضافه شود. اگر مقدار هر یک از این کلیدهای شناخته‌شده از نوع
-// موردانتظار (رشته، یا آرایه‌ی رشته) نباشد، false برمی‌گرداند تا فراخواننده
-// عملیات را کاملاً fail-closed کند.
-func collectOutboundTagReferences(node interface{}, refs map[string]bool) bool {
-	switch v := node.(type) {
-	case map[string]interface{}:
-		for key, val := range v {
-			switch key {
-			case "outbound", "detour", "final", "default":
-				s, isStr := val.(string)
-				if !isStr {
-					return false
-				}
-				if s != "" {
-					refs[s] = true
-				}
-			case "outbounds":
-				if arr, isArr := val.([]interface{}); isArr {
-					for _, item := range arr {
-						// اعضای رشته‌ای (selector/urltest) reference هستند؛ اعضای
-						// object (خودِ آرایه‌ی اصلی outbounds در ریشه‌ی سند) اینجا
-						// نادیده گرفته می‌شوند چون توسط حلقه‌ی type-safe موجود در
-						// فاز ۱ جداگانه و سخت‌گیرانه پردازش می‌شوند.
-						if s, isStr := item.(string); isStr && s != "" {
-							refs[s] = true
-						}
-					}
-				}
-			}
-			if !collectOutboundTagReferences(val, refs) {
-				return false
-			}
-		}
-	case []interface{}:
-		for _, item := range v {
-			if !collectOutboundTagReferences(item, refs) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func injectExtraIntoSingBoxJSON(body []byte, extraConfigs []string, warningCfg string) (out []byte, ok bool) {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("[SingBoxInject] recovered panic: %v", r)
-			out, ok = nil, false
-		}
-	}()
-	body = bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))
-
-	// ============================================================
-	// فاز ۱: Validate — بدون هیچ mutation روی root/outbounds اصلی
-	// ============================================================
-
-	// 📌 اعتبارسنجی UTF-8 قبل از هرگونه parse: بدنه‌ای که ساختار JSON آن
-	// syntactically معتبر ولی حاوی بایت‌های نامعتبر UTF-8 باشد هم رد می‌شود.
-	if !utf8.Valid(body) {
-		return nil, false
-	}
-
-	// 📌 json.Decoder با UseNumber به‌جای json.Unmarshal مستقیم روی
-	// interface{}: اعداد صحیح بزرگ در float64 دقت خود را از دست می‌دهند
-	// (مثلاً یک عدد ۱۹ رقمی)؛ با UseNumber این مقادیر به‌صورت json.Number
-	// (رشته‌ی خام) نگه داشته می‌شوند و در marshal نهایی بدون تغییر بازتولید
-	// می‌شوند. dec.More() صراحتاً هر داده‌ی اضافی بعد از سند JSON کامل را رد
-	// می‌کند — دقیقاً همان سخت‌گیری‌ای که json.Unmarshal به‌صورت ضمنی داشت.
-	var root map[string]interface{}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	if err := dec.Decode(&root); err != nil {
-		return nil, false
-	}
-	if dec.More() {
-		return nil, false
-	}
-
-	rawOutbounds, exists := root["outbounds"]
-	if !exists {
-		return nil, false
-	}
-	outbounds, isArray := rawOutbounds.([]interface{})
-	if !isArray {
-		return nil, false
-	}
-
-	existingTags := make(map[string]bool, len(outbounds))
-	// reservedRefs: هر رشته‌ای که در هر جای سند به‌عنوان reference به یک تگ
-	// outbound شناخته می‌شود — چه داخل آرایه‌ی outbounds هر selector/urltest،
-	// چه route.final، چه route.rules[*].outbound، چه هر فیلد detour/default
-	// در هر نقطه از سند. این‌ها هم باید مثل تگ‌های واقعی از تصادم با تگ‌های
-	// تولیدی محافظت شوند، حتی اگر خودشان یک outbound موجود نباشند.
-	reservedRefs := make(map[string]bool)
-	if !collectOutboundTagReferences(root, reservedRefs) {
-		// یک فیلد شناخته‌شده‌ی reference (outbound/detour/final/default) با
-		// نوع غیرمنتظره (نه رشته) پیدا شد — نمی‌توانیم اثبات کنیم ادامه‌ی
-		// عملیات ایمن است؛ کل عملیات fail-closed می‌شود.
-		return nil, false
-	}
-	var targetGroupMap map[string]interface{}
-	var targetGroupExistingTags []interface{}
-
-	// 📌 هر outbound از نوع selector/urltest باید مستقل و کامل اعتبارسنجی
-	// شود — نه فقط اولین موردی که پیدا می‌شود. یک selector/urltest معیوب
-	// در هر نقطه‌ای از آرایه (حتی بعد از یک مورد معتبر) باعث fail-closed
-	// کامل می‌شود.
-	for _, ob := range outbounds {
-		obMap, isMap := ob.(map[string]interface{})
-		if !isMap {
-			// یک outbound موجود ساختار غیرمنتظره دارد — نمی‌توانیم اثبات کنیم
-			// دستکاری آن ایمن است؛ کل عملیات fail-closed می‌شود.
-			return nil, false
-		}
-
-		if tagRaw, hasTag := obMap["tag"]; hasTag {
-			tagStr, isStr := tagRaw.(string)
-			if !isStr {
-				return nil, false
-			}
-			existingTags[tagStr] = true
-		}
-
-		typeRaw, hasType := obMap["type"]
-		if !hasType {
-			continue
-		}
-		typeStr, isStr := typeRaw.(string)
-		if !isStr {
-			return nil, false
-		}
-		if typeStr != "selector" && typeStr != "urltest" {
-			continue
-		}
-
-		groupOutboundsRaw, hasGroupOutbounds := obMap["outbounds"]
-		if !hasGroupOutbounds {
-			return nil, false
-		}
-		groupOutbounds, isGroupArray := groupOutboundsRaw.([]interface{})
-		if !isGroupArray {
-			return nil, false
-		}
-		for _, gt := range groupOutbounds {
-			gtStr, isStr := gt.(string)
-			if !isStr {
-				return nil, false
-			}
-			reservedRefs[gtStr] = true
-		}
-
-		if targetGroupMap == nil {
-			targetGroupMap = obMap
-			targetGroupExistingTags = groupOutbounds
-		}
-	}
-
-	type injectItem struct {
-		uri string
-		tag string
-	}
-	var items []injectItem
-
-	warningCfg = strings.TrimSpace(warningCfg)
-	if warningCfg != "" {
-		items = append(items, injectItem{uri: warningCfg, tag: "agg-warning"})
-	}
-	extraIdx := 0
-	for _, cfg := range extraConfigs {
-		cfg = strings.TrimSpace(cfg)
-		if cfg == "" {
-			continue
-		}
-		extraIdx++
-		items = append(items, injectItem{uri: cfg, tag: fmt.Sprintf("agg-extra-%d", extraIdx)})
-	}
-
-	if len(items) == 0 {
-		return nil, false
-	}
-
-	generatedTagSet := make(map[string]bool, len(items))
-	var generatedOutbounds []interface{}
-	var generatedTags []string
-
-	for _, item := range items {
-		if existingTags[item.tag] || generatedTagSet[item.tag] || reservedRefs[item.tag] {
-			// تصادم تگ با کانفیگ موجود کاربر یا یک reference داخل
-			// selector/urltest — هرگز rename/overwrite نمی‌کنیم، کل
-			// عملیات fail-closed می‌شود.
-			return nil, false
-		}
-		outbound, err := convertURIToSingBoxOutbound(item.uri, item.tag)
-		if err != nil {
-			// یک URI نامعتبر هرگز باعث skip آن آیتم و ادامه‌ی بقیه نمی‌شود؛
-			// طبق الزام Atomic Fail-Safe کل عملیات fail-closed می‌شود.
-			log.Printf("[SingBoxInject] تبدیل کانفیگ به outbound ناموفق بود؛ عملیات کاملاً fail-safe شد: %v", err)
-			return nil, false
-		}
-		generatedTagSet[item.tag] = true
-		generatedOutbounds = append(generatedOutbounds, outbound)
-		generatedTags = append(generatedTags, item.tag)
-	}
-
-	// ============================================================
-	// فاز ۲: Mutate — فقط بعد از موفقیت کامل تمام اعتبارسنجی‌های فاز ۱
-	// ============================================================
-
-	newOutbounds := make([]interface{}, len(outbounds), len(outbounds)+len(generatedOutbounds))
-	copy(newOutbounds, outbounds)
-	newOutbounds = append(newOutbounds, generatedOutbounds...)
-	root["outbounds"] = newOutbounds
-
-	if targetGroupMap != nil {
-		newGroupOutbounds := make([]interface{}, len(targetGroupExistingTags), len(targetGroupExistingTags)+len(generatedTags))
-		copy(newGroupOutbounds, targetGroupExistingTags)
-		for _, tag := range generatedTags {
-			newGroupOutbounds = append(newGroupOutbounds, tag)
-		}
-		targetGroupMap["outbounds"] = newGroupOutbounds
-	}
-
-	final, err := json.Marshal(root)
-	if err != nil {
-		return nil, false
-	}
-	return final, true
-}
-
-// requestWantsJSONFormat کاملاً مستقل از detectClientApp (تله‌متری
-// داشبورد ادمین) است — فقط برای تصمیم‌گیری فرمت پاسخ استفاده می‌شود.
-func requestWantsJSONFormat(r *http.Request) bool {
-	if r == nil {
-		return false
-	}
-	ua := strings.ToLower(strings.TrimSpace(r.Header.Get("User-Agent")))
-	if ua == "" {
-		return false
-	}
-	markers := []string{"sing-box", "sfa", "sfi", "sfd", "sfm"}
-	for _, m := range markers {
-		if strings.Contains(ua, m) {
-			return true
-		}
-	}
-	return false
-}
-
-// formatBlockResponse رفتار فعلی (text/plain) را برای غیر-JSON دقیقاً
-// حفظ می‌کند. برای کلاینت‌های سینگ‌باکس، blockConfig هرگز به‌عنوان یک
-// URI پروکسی parse/convert نمی‌شود — همیشه فقط یک outbound "direct"
-// ساده تولید می‌شود تا هیچ URI پروکسی/credential واقعی از طریق پیام
-// بلاک درز نکند.
-func formatBlockResponse(blockConfig string, wantsJSON bool) (contentType string, body []byte) {
-	blockConfig = strings.TrimSpace(blockConfig)
-	if blockConfig == "" {
-		blockConfig = "SUBSCRIPTION_BLOCKED"
-	}
-
-	if !wantsJSON {
-		return "text/plain; charset=utf-8", []byte(blockConfig)
-	}
-
-	// 📌 محافظت نشتی credential: در پاسخ JSON سخت‌گیرانه (کلاینت‌های
-	// سینگ‌باکس)، blockConfig هرگز به هیچ شکلی — کامل یا جزئی — در پاسخ
-	// نمایش داده نمی‌شود. قبلاً اینجا یک heuristic بر اساس وجود "://"
-	// بود که فقط URIهای پروکسی را فیلتر می‌کرد؛ آن heuristic حذف شده،
-	// چون blockConfig می‌تواند حاوی UUID/پسورد/توکن حتی بدون "://" هم
-	// باشد (مثلاً وقتی کاربر متن آزاد وارد کرده). پاسخ JSON همیشه و
-	// بدون قید و شرط دقیقاً همین رشته‌ی ثابت است.
-	const jsonBlockTag = "⛔ SUBSCRIPTION_BLOCKED"
-
-	outbound := map[string]interface{}{
-		"type": "direct",
-		"tag":  jsonBlockTag,
-	}
-	root := map[string]interface{}{
-		"outbounds": []interface{}{outbound},
-	}
-	final, err := json.Marshal(root)
-	if err != nil {
-		// 📌 حتی در این مسیر خطای بسیار بعید marshal، هرگز به fallback
-		// متنی حاوی blockConfig برنمی‌گردیم — کلاینت درخواست JSON کرده
-		// و باید فقط پیام ثابت و بی‌خطر را ببیند، نه یک fallback که
-		// می‌تواند secret را افشا کند.
-		return "application/json; charset=utf-8", []byte(`{"outbounds":[{"type":"direct","tag":"` + jsonBlockTag + `"}]}`)
-	}
-	return "application/json; charset=utf-8", final
-}
-
 func containsValidSubscriptionURI(text string) bool {
 	lines := strings.Split(text, "\n")
 	validProtocols := []string{"vless://", "vmess://", "ss://", "trojan://", "tuic://", "hysteria2://", "hysteria://", "wireguard://", "wg://", "tg://", "socks://", "http://"}
@@ -2047,7 +769,8 @@ func fetchAndCache() {
 
 	// ---- فاز ۱: خواندن لیست لینک‌ها — قفل فقط برای همین خواندن کوتاه ----
 	dbLock.Lock()
-	rows, err := db.Query("SELECT id, title, url, COALESCE(target_inbounds, 'all') FROM main_links WHERE COALESCE(is_active, 1) = 1")
+	// لینک‌های Z‌دارِ منقضی‌شده هرگز تحویل داده نمی‌شوند؛ دیگر واکشی هم نمی‌شوند (۱ روز حاشیه).
+	rows, err := db.Query("SELECT id, title, url, COALESCE(target_inbounds, 'all') FROM main_links WHERE COALESCE(is_active, 1) = 1 AND (COALESCE(cycle_end, '') = '' OR cycle_end >= ?)", civilDayString(civilDay(time.Now())-1))
 	if err != nil {
 		dbLock.Unlock()
 		log.Printf("[CronFetch] DB Error: %v", err)
@@ -2097,11 +820,7 @@ func fetchAndCache() {
 			continue
 		}
 
-		// 📌 محدودسازی حافظه: یک لینک مادر upstream که پاسخ بسیار حجیمی
-		// برمی‌گرداند نباید کل حافظه‌ی پروسه را مصرف کند. طبق همان سقف و
-		// همان منطق fail-safe در handleSub/handleSubPasarGuard، بدنه‌ی
-		// بیش از حد مجاز کاملاً رد می‌شود (نه truncate و ادامه).
-		bodyBytes, readErr := readBoundedBody(resp.Body, maxUpstreamSubscriptionBodyBytes)
+		bodyBytes, readErr := readLimited(resp.Body, maxMotherLinkBody)
 		resp.Body.Close()
 		if readErr != nil {
 			log.Printf("[CronFetch] خطای خواندن پاسخ '%s': %v", l.Title, readErr)
@@ -2400,6 +1119,613 @@ func getCachedConfigsForDay(day int) []string {
 	return getCachedConfigsForActiveLinks(activeIDs)
 }
 
+// ============================================================
+// 🗓️ موتور Z (cycle_end): انتخاب لینک «دوره‌ی قبلی/جدید» بر اساس تاریخ انقضای کاربر
+//
+// همه‌ی مقایسه‌ها بر پایه‌ی «تاریخ تقویم میلادی به وقت تهران» (عدد صحیح روز) انجام
+// می‌شود؛ تقویم شمسی فقط برای روز خرید (cohort) و نمایش در UI استفاده می‌شود.
+// لینک‌هایی که cycle_end ندارند دقیقاً با همان رفتار قدیمی (روز خرید + all) تحویل
+// داده می‌شوند.
+// ============================================================
+
+var (
+	cycleLocOnce sync.Once
+	cycleLoc     *time.Location
+)
+
+// tehranLocation ساعت رسمی تهران را برمی‌گرداند (tzdata توکار برنامه است، پس به
+// سیستم‌عامل وابسته نیست؛ در بدترین حالت منطقه‌ی ثابت +۳:۳۰ استفاده می‌شود).
+func tehranLocation() *time.Location {
+	cycleLocOnce.Do(func() {
+		if loc, err := time.LoadLocation("Asia/Tehran"); err == nil {
+			cycleLoc = loc
+			return
+		}
+		cycleLoc = time.FixedZone("IRST", 3*3600+1800)
+	})
+	return cycleLoc
+}
+
+// civilDay شماره‌ی روزِ تقویم میلادی (به وقت تهران) از 1970-01-01 را برمی‌گرداند.
+func civilDay(t time.Time) int {
+	y, m, d := t.In(tehranLocation()).Date()
+	return int(time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Unix() / 86400)
+}
+
+func civilDayToTime(n int) time.Time {
+	return time.Unix(int64(n)*86400, 0).UTC()
+}
+
+func civilDayString(n int) string {
+	return civilDayToTime(n).Format("2006-01-02")
+}
+
+// parseCycleEnd رشته‌ی YYYY-MM-DD را به شماره‌ی روز تبدیل می‌کند.
+func parseCycleEnd(s string) (int, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, false
+	}
+	t, err := time.Parse("2006-01-02", s)
+	if err != nil || t.Year() < 2000 || t.Year() > 2100 {
+		return 0, false
+	}
+	return int(t.Unix() / 86400), true
+}
+
+func jalaliOfCivilDay(n int) (int, int, int) {
+	t := civilDayToTime(n)
+	return gregorianToJalali(t.Year(), int(t.Month()), t.Day())
+}
+
+// jalaliDayFromTime روز شمسی (۱ تا ۳۱) یک لحظه را به وقت تهران برمی‌گرداند.
+func jalaliDayFromTime(t time.Time) int {
+	_, _, jd := jalaliOfCivilDay(civilDay(t))
+	return jd
+}
+
+// jalaliDayOccurrence اولین روز میلادی (≥ startDay) را برمی‌گرداند که روز شمسی‌اش
+// برابر targetJalaliDay باشد. اگر ماه کوتاه‌تر از آن روز باشد (مثلاً روز ۳۱ در یک
+// ماه ۳۰ روزه)، آخرین روز همان ماه برگردانده می‌شود.
+func jalaliDayOccurrence(startDay, targetJalaliDay int) int {
+	for d := startDay; d < startDay+70; d++ {
+		_, jm, jd := jalaliOfCivilDay(d)
+		if jd == targetJalaliDay {
+			return d
+		}
+		if targetJalaliDay > jd {
+			if _, jm2, _ := jalaliOfCivilDay(d + 1); jm2 != jm {
+				return d
+			}
+		}
+	}
+	return startDay
+}
+
+// parsePGTime زمان‌های پاسارگارد (RFC3339 با/بدون کسر ثانیه، یا بدون منطقه که UTC
+// فرض می‌شود) را می‌خواند.
+func parsePGTime(s string) (time.Time, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t, true
+	}
+	for _, layout := range []string{"2006-01-02T15:04:05.999999999", "2006-01-02T15:04:05", "2006-01-02 15:04:05"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// parseExpireRaw فیلد expire را می‌خواند: رشته‌ی زمان، یا عدد epoch؛ null/0 یعنی نامحدود.
+func parseExpireRaw(raw json.RawMessage) (time.Time, bool) {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return time.Time{}, false
+	}
+	if strings.HasPrefix(s, "\"") {
+		var str string
+		if err := json.Unmarshal(raw, &str); err != nil {
+			return time.Time{}, false
+		}
+		return parsePGTime(str)
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil && f > 0 {
+		return time.Unix(int64(f), 0), true
+	}
+	return time.Time{}, false
+}
+
+// parseSecondsRaw فیلد on_hold_expire_duration (ثانیه) را به Duration تبدیل می‌کند.
+func parseSecondsRaw(raw json.RawMessage) (time.Duration, bool) {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return 0, false
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil && f > 0 {
+		return time.Duration(f * float64(time.Second)), true
+	}
+	return 0, false
+}
+
+func absInt(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
+}
+
+// ---------- تنظیمات موتور (جدول cycle_settings) ----------
+
+type CycleSettings struct {
+	ShadowMode           bool
+	CycleDays            int
+	TestMaxHours         int
+	TestUsernamePrefix   string
+	TestTargetOffsetDays int
+	// TestFallbackIncludeAll: در fallback تست (روز هدف بدون لینک Z‌دار) لینک‌های بدون تاریخِ all هم داده شود؟
+	TestFallbackIncludeAll bool
+}
+
+var (
+	cycleSettingsMu      sync.RWMutex
+	cycleSettingsCache   CycleSettings
+	cycleSettingsExpires time.Time
+)
+
+func getCycleSettings() CycleSettings {
+	now := time.Now()
+	cycleSettingsMu.RLock()
+	cached, expires := cycleSettingsCache, cycleSettingsExpires
+	cycleSettingsMu.RUnlock()
+	if now.Before(expires) {
+		return cached
+	}
+
+	s := CycleSettings{CycleDays: 30, TestMaxHours: 24, TestFallbackIncludeAll: true}
+	if db != nil {
+		rows, err := db.Query("SELECT key, value FROM cycle_settings")
+		if err != nil {
+			log.Printf("[Cycle] خواندن cycle_settings ناموفق بود: %v", err)
+		} else {
+			for rows.Next() {
+				var k, v string
+				if err := rows.Scan(&k, &v); err != nil {
+					continue
+				}
+				switch k {
+				case "shadow_mode":
+					s.ShadowMode = parseBool(v)
+				case "cycle_days":
+					s.CycleDays = parseInt(v, s.CycleDays)
+				case "test_max_hours":
+					s.TestMaxHours = parseInt(v, s.TestMaxHours)
+				case "test_username_prefix":
+					s.TestUsernamePrefix = strings.TrimSpace(v)
+				case "test_target_offset_days":
+					s.TestTargetOffsetDays = parseInt(v, s.TestTargetOffsetDays)
+				case "test_fallback_include_all":
+					s.TestFallbackIncludeAll = parseBool(v)
+				}
+			}
+			rows.Close()
+		}
+	}
+	if s.CycleDays <= 0 {
+		s.CycleDays = 30
+	}
+	if s.TestMaxHours <= 0 {
+		s.TestMaxHours = 24
+	}
+	if s.TestTargetOffsetDays < 0 || s.TestTargetOffsetDays > 7 {
+		s.TestTargetOffsetDays = 0
+	}
+
+	cycleSettingsMu.Lock()
+	cycleSettingsCache = s
+	cycleSettingsExpires = now.Add(5 * time.Second)
+	cycleSettingsMu.Unlock()
+	return s
+}
+
+func invalidateCycleSettingsCache() {
+	cycleSettingsMu.Lock()
+	cycleSettingsExpires = time.Time{}
+	cycleSettingsMu.Unlock()
+}
+
+// ---------- بارگذاری و انتخاب لینک‌ها ----------
+
+type cycleLinkRec struct {
+	ID           int
+	Target       string
+	Pool         string
+	RotationMins int
+	Z            int
+	HasZ         bool
+}
+
+func loadCycleLinks(targets []string) []cycleLinkRec {
+	seen := make(map[string]bool, len(targets))
+	var uniq []string
+	for _, t := range targets {
+		if !seen[t] {
+			seen[t] = true
+			uniq = append(uniq, t)
+		}
+	}
+	if len(uniq) == 0 {
+		return nil
+	}
+	placeholders := make([]string, len(uniq))
+	args := make([]interface{}, len(uniq))
+	for i, t := range uniq {
+		placeholders[i] = "?"
+		args[i] = t
+	}
+	query := "SELECT id, COALESCE(target_inbounds,'all'), COALESCE(pool_name,''), COALESCE(rotation_hours,0), COALESCE(cycle_end,'') FROM main_links WHERE COALESCE(is_active, 1) = 1 AND target_inbounds IN (" + strings.Join(placeholders, ",") + ")"
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		log.Printf("[Cycle] DB Query Error: %v", err)
+		return nil
+	}
+	defer rows.Close()
+
+	var out []cycleLinkRec
+	for rows.Next() {
+		var rec cycleLinkRec
+		var ce string
+		if err := rows.Scan(&rec.ID, &rec.Target, &rec.Pool, &rec.RotationMins, &ce); err != nil {
+			continue
+		}
+		rec.Z, rec.HasZ = parseCycleEnd(ce)
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("[Cycle] خواندن لینک‌ها ناقص ماند: %v", err)
+	}
+	return out
+}
+
+// rotateCycleLinkIDs همان چرخش pool قدیمی را اعمال می‌کند: لینک‌های بدون pool همیشه،
+// و از هر pool فقط یک لینک بر اساس پنجره‌ی زمانی.
+func rotateCycleLinkIDs(links []cycleLinkRec) []int {
+	if len(links) == 0 {
+		return nil
+	}
+	var ids []int
+	pools := make(map[string][]cycleLinkRec)
+	for _, l := range links {
+		if l.Pool == "" {
+			ids = append(ids, l.ID)
+			continue
+		}
+		if l.RotationMins <= 0 {
+			l.RotationMins = 1
+		}
+		pools[l.Pool] = append(pools[l.Pool], l)
+	}
+	currentUnixMinute := time.Now().Unix() / 60
+	for _, pool := range pools {
+		sort.SliceStable(pool, func(i, j int) bool { return pool[i].ID < pool[j].ID })
+		maxRot := 1
+		for _, l := range pool {
+			if l.RotationMins > maxRot {
+				maxRot = l.RotationMins
+			}
+		}
+		idx := (currentUnixMinute / int64(maxRot)) % int64(len(pool))
+		ids = append(ids, pool[int(idx)].ID)
+	}
+	return ids
+}
+
+// pickNearestCycle از بین لینک‌های (زنده‌ی) دارای Z، آن Zای را انتخاب می‌کند که
+// کمترین |E − Z| را دارد (در تساوی، Z کوچک‌تر). اگر expire نامحدود باشد، بزرگ‌ترین Z.
+// همه‌ی لینک‌های هم‌Z برگردانده می‌شوند.
+func pickNearestCycle(links []cycleLinkRec, hasE bool, eDay int) []cycleLinkRec {
+	if len(links) == 0 {
+		return nil
+	}
+	bestZ, bestDist := 0, 0
+	found := false
+	for _, l := range links {
+		dist := -l.Z
+		if hasE {
+			dist = absInt(eDay - l.Z)
+		}
+		if !found || dist < bestDist || (dist == bestDist && l.Z < bestZ) {
+			found, bestZ, bestDist = true, l.Z, dist
+		}
+	}
+	var out []cycleLinkRec
+	for _, l := range links {
+		if l.Z == bestZ {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// pickTestCycle برای اکانت تست: زودترین Z در بازه‌ی [T, T+14] (جایگاه «در حال انقضا»)
+// را انتخاب می‌کند؛ لینک «دوره‌ی جدید» (Z دورتر) هرگز انتخاب نمی‌شود.
+func pickTestCycle(links []cycleLinkRec, tDay int) []cycleLinkRec {
+	bestZ := 0
+	found := false
+	for _, l := range links {
+		if l.Z < tDay || l.Z > tDay+14 {
+			continue
+		}
+		if !found || l.Z < bestZ {
+			found, bestZ = true, l.Z
+		}
+	}
+	if !found {
+		return nil
+	}
+	var out []cycleLinkRec
+	for _, l := range links {
+		if l.Z == bestZ {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// expireIsMalformed: expire «وجود دارد» (غیر null/خالی/صفر) ولی قابل parse نیست.
+func expireIsMalformed(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" || s == "0" || s == `""` {
+		return false
+	}
+	_, ok := parseExpireRaw(raw)
+	return !ok
+}
+
+// getLegacyUndatedAllConfigs: لینک‌های فعالِ all که cycle_end ندارند (رفتار قدیمی، بدون لینک‌های دوره‌ی جدید/منقضی).
+func getLegacyUndatedAllConfigs() []string {
+	var legacy []cycleLinkRec
+	for _, l := range loadCycleLinks([]string{"all"}) {
+		if !l.HasZ {
+			legacy = append(legacy, l)
+		}
+	}
+	return getCachedConfigsForActiveLinks(rotateCycleLinkIDs(legacy))
+}
+
+// computeCycleConfigs قلب موتور: کانفیگ‌های اضافه‌ی یک کاربر فعال را برمی‌گرداند.
+func computeCycleConfigs(info *pasarGuardUserInfo, st CycleSettings, now time.Time) []string {
+	// اطلاعات کاربر در دسترس نیست، created_at نامعتبر است، یا expire «وجود دارد ولی
+	// نامعتبر» است: هویت/اعتبار کاربر نامعلوم است ← فقط لینک‌های all بدون تاریخ (هرگز
+	// لینک‌های دوره‌ی جدید/منقضی).
+	if info == nil || expireIsMalformed(info.Expire) {
+		return getLegacyUndatedAllConfigs()
+	}
+	created, ok := parsePGTime(info.CreatedAt)
+	if !ok {
+		return getLegacyUndatedAllConfigs()
+	}
+
+	today := civilDay(now)
+	createdDay := civilDay(created)
+	cohortStr := strconv.Itoa(jalaliDayFromTime(created))
+
+	expire, hasExpire := parseExpireRaw(info.Expire)
+	onHoldDur, hasOnHold := parseSecondsRaw(info.OnHoldExpireDuration)
+
+	var duration time.Duration
+	durKnown := false
+	if hasExpire {
+		duration, durKnown = expire.Sub(created), true
+	} else if hasOnHold {
+		duration, durKnown = onHoldDur, true
+	}
+
+	isTest := false
+	if durKnown {
+		isTest = duration >= 0 && duration <= time.Duration(st.TestMaxHours)*time.Hour
+	} else if st.TestUsernamePrefix != "" &&
+		strings.HasPrefix(strings.ToLower(info.Username), strings.ToLower(st.TestUsernamePrefix)) {
+		isTest = true
+	}
+
+	// ---------- اکانت تست: فقط مختص روز صدور (به وقت تهران) ----------
+	if isTest {
+		if today > createdDay {
+			return nil // مرز نیمه‌شب تهران
+		}
+		tDay := createdDay + st.TestTargetOffsetDays
+		_, _, tJalali := jalaliOfCivilDay(tDay)
+		targetStr := strconv.Itoa(tJalali)
+
+		links := loadCycleLinks([]string{targetStr, "all"})
+		var targetZ, legacy []cycleLinkRec
+		hasAnyZ := false
+		for _, l := range links {
+			if l.Target == targetStr && l.HasZ {
+				hasAnyZ = true
+				if l.Z >= today {
+					targetZ = append(targetZ, l)
+				}
+				continue
+			}
+			if l.HasZ {
+				continue // لینک Z‌دارِ all هرگز به تست داده نمی‌شود
+			}
+			// fallback: فقط لینک‌های بدون تاریخِ «روز هدف»، و all فقط اگر تنظیم اجازه دهد.
+			if l.Target == targetStr || (l.Target == "all" && st.TestFallbackIncludeAll) {
+				legacy = append(legacy, l)
+			}
+		}
+		if hasAnyZ {
+			return getCachedConfigsForActiveLinks(rotateCycleLinkIDs(pickTestCycle(targetZ, tDay)))
+		}
+		// روز هدف هنوز لینک Z‌دار ندارد: رفتار قدیمی (فقط لینک‌های بدون تاریخ).
+		return getCachedConfigsForActiveLinks(rotateCycleLinkIDs(legacy))
+	}
+
+	// ---------- کاربر عادی ----------
+	if hasExpire && today > civilDay(expire) {
+		return nil // تاریخ انقضا گذشته است
+	}
+	hasE := false
+	eDay := 0
+	if hasExpire {
+		hasE, eDay = true, civilDay(expire)
+	} else if hasOnHold {
+		base := now
+		if created.After(now) {
+			base = created
+		}
+		hasE, eDay = true, civilDay(base.Add(onHoldDur))
+	}
+
+	links := loadCycleLinks([]string{cohortStr, "all"})
+	var legacy, dayZ, allZ []cycleLinkRec
+	for _, l := range links {
+		switch {
+		case !l.HasZ:
+			legacy = append(legacy, l)
+		case l.Z < today:
+			// لینک منقضی‌شده: هرگز تحویل داده نمی‌شود.
+		case l.Target == "all":
+			allZ = append(allZ, l)
+		default:
+			dayZ = append(dayZ, l)
+		}
+	}
+	ids := rotateCycleLinkIDs(legacy)
+	ids = append(ids, rotateCycleLinkIDs(pickNearestCycle(dayZ, hasE, eDay))...)
+	ids = append(ids, rotateCycleLinkIDs(pickNearestCycle(allZ, hasE, eDay))...)
+	return getCachedConfigsForActiveLinks(ids)
+}
+
+var cycleShadowLastLog atomic.Int64
+
+// getExtraConfigsForUser نقطه‌ی ورود هندلر ساب پاسارگارد است. legacyDay همان روز خرید
+// قدیمی (jalaliDayOfPurchase) است که فقط در shadow_mode برای مقایسه استفاده می‌شود.
+func getExtraConfigsForUser(info *pasarGuardUserInfo, active bool, legacyDay int) []string {
+	if !active {
+		return nil
+	}
+	st := getCycleSettings()
+	now := time.Now()
+	if !st.ShadowMode {
+		return computeCycleConfigs(info, st, now)
+	}
+	legacy := getCachedConfigsForDay(legacyDay)
+	next := computeCycleConfigs(info, st, now)
+	a := append([]string(nil), legacy...)
+	b := append([]string(nil), next...)
+	sort.Strings(a)
+	sort.Strings(b)
+	same := len(a) == len(b)
+	for i := 0; same && i < len(a); i++ {
+		same = a[i] == b[i]
+	}
+	if !same {
+		if last := cycleShadowLastLog.Load(); now.Unix()-last >= 10 && cycleShadowLastLog.CompareAndSwap(last, now.Unix()) {
+			log.Printf("[CycleShadow] تفاوت موتور جدید با رفتار قدیمی: قدیمی=%d جدید=%d", len(a), len(b))
+		}
+	}
+	return legacy
+}
+
+// ---------- کمک‌تابع‌های کنسول ادمین ----------
+
+type cycleDefault struct {
+	Prev string `json:"prev"`
+	Next string `json:"next"`
+}
+
+// buildCycleDefaultsJSON برای هر روز شمسی (۱ تا ۳۱) تاریخ پیش‌فرض پایان «دوره‌ی قبلی»
+// (اولین وقوع آن روز از امروز) و «دوره‌ی جدید» (قبلی + cycle_days) را می‌سازد.
+func buildCycleDefaultsJSON(today, cycleDays int) template.JS {
+	m := make(map[string]cycleDefault, 31)
+	for d := 1; d <= 31; d++ {
+		prev := jalaliDayOccurrence(today, d)
+		m[strconv.Itoa(d)] = cycleDefault{Prev: civilDayString(prev), Next: civilDayString(prev + cycleDays)}
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return template.JS("{}")
+	}
+	return template.JS(string(b))
+}
+
+// normalizeCycleEndInput تاریخ پایان دوره‌ی ارسال‌شده از فرم را اعتبارسنجی/نرمال می‌کند.
+// اگر خالی بود و جایگاه prev/next انتخاب شده بود، مقدار خودکار محاسبه می‌شود.
+func normalizeCycleEndInput(rawEnd, slot, inbounds string) (string, error) {
+	rawEnd = strings.TrimSpace(rawEnd)
+	slot = strings.TrimSpace(slot)
+	if rawEnd != "" {
+		n, ok := parseCycleEnd(rawEnd)
+		if !ok {
+			return "", fmt.Errorf("تاریخ پایان دوره نامعتبر است (فرمت YYYY-MM-DD)")
+		}
+		return civilDayString(n), nil
+	}
+	if slot != "prev" && slot != "next" {
+		return "", nil
+	}
+	day, err := strconv.Atoi(inbounds)
+	if err != nil || day < 1 || day > 31 {
+		return "", fmt.Errorf("برای محاسبه‌ی خودکار تاریخ پایان باید یک روز (۱ تا ۳۱) انتخاب شود؛ برای لینک عمومی تاریخ را دستی وارد کنید")
+	}
+	prev := jalaliDayOccurrence(civilDay(time.Now()), day)
+	if slot == "next" {
+		return civilDayString(prev + getCycleSettings().CycleDays), nil
+	}
+	return civilDayString(prev), nil
+}
+
+// annotateCycleGroup برچسب «قبلی/جدید/منقضی» را برای لینک‌های یک گروه محاسبه می‌کند و
+// در صورت کمبود پوشش، یک هشدار برمی‌گرداند.
+func annotateCycleGroup(rows []LinkRow, today int, warnEligible bool) string {
+	liveSet := make(map[int]bool)
+	hasAnyZ := false
+	for i := range rows {
+		if z, ok := parseCycleEnd(rows[i].CycleEnd); ok {
+			hasAnyZ = true
+			if z >= today && rows[i].Active {
+				liveSet[z] = true
+			}
+		}
+	}
+	var liveZ []int
+	for z := range liveSet {
+		liveZ = append(liveZ, z)
+	}
+	sort.Ints(liveZ)
+	for i := range rows {
+		if strings.TrimSpace(rows[i].CycleEnd) == "" {
+			continue
+		}
+		z, ok := parseCycleEnd(rows[i].CycleEnd)
+		if !ok {
+			rows[i].CycleBadge, rows[i].CycleBadgeClass = "نامعتبر", "bg-danger"
+			continue
+		}
+		jy, jm, jd := jalaliOfCivilDay(z)
+		rows[i].CycleEndJalali = fmt.Sprintf("%d/%02d/%02d", jy, jm, jd)
+		switch {
+		case z < today:
+			rows[i].CycleBadge, rows[i].CycleBadgeClass = "منقضی", "bg-secondary"
+		case len(liveZ) > 0 && z == liveZ[0]:
+			rows[i].CycleBadge, rows[i].CycleBadgeClass = "قبلی (در حال انقضا)", "bg-warning text-dark"
+		default:
+			rows[i].CycleBadge, rows[i].CycleBadgeClass = "جدید", "bg-success"
+		}
+	}
+	if warnEligible && hasAnyZ && len(liveZ) < 2 {
+		return "کمتر از دو دوره‌ی زنده — خطر قطعی"
+	}
+	return ""
+}
+
 func normalizeURIPath(v string) string {
 	if v == "" {
 		return "/"
@@ -2418,6 +1744,10 @@ type pasarGuardUserInfo struct {
 	CreatedAt string `json:"created_at"`
 	Status    string `json:"status"`
 	Username  string `json:"username"`
+	// 📌 فیلدهای موتور Z: عمداً RawMessage هستند تا یک نوع غیرمنتظره (null، رشته،
+	// عدد) هرگز کل decode پاسخ /info را خراب نکند.
+	Expire               json.RawMessage `json:"expire"`
+	OnHoldExpireDuration json.RawMessage `json:"on_hold_expire_duration"`
 }
 
 // 📌 کش TTL برای اطلاعات کاربر PasarGuard. از نسخه‌ی قبلی حفظ شده،
@@ -2432,6 +1762,8 @@ type cachedUserInfo struct {
 	// نتیجه‌ی یکسان در هر بار تازه‌سازی کش استفاده می‌شود.
 	persistedValue string
 	expiresAt      time.Time
+	// staleUntil: تا این زمان، info معتبر قبلی در خطای موقت upstream قابل استفاده است.
+	staleUntil time.Time
 }
 
 var (
@@ -2459,25 +1791,28 @@ func getPasarGuardUserInfoIfCached(token string) *pasarGuardUserInfo {
 }
 
 // Garbage Collector: پاکسازی رم از دیتاهای قدیمی هر ۳۰ ثانیه
+// purgeUserInfoCache ورودی‌هایی را حذف می‌کند که هم TTL عادی و هم مهلت stale‌شان تمام شده.
+func purgeUserInfoCache(now time.Time) {
+	pgUserInfoCacheLock.Lock()
+	for token, cached := range pgUserInfoCache {
+		if now.After(cached.expiresAt) && now.After(cached.staleUntil) {
+			delete(pgUserInfoCache, token)
+		}
+	}
+	pgUserInfoCacheLock.Unlock()
+}
+
 func startUserInfoCacheGC() {
 	for {
 		time.Sleep(30 * time.Second)
-		now := time.Now()
-
-		pgUserInfoCacheLock.Lock()
-		for token, cached := range pgUserInfoCache {
-			if now.After(cached.expiresAt) {
-				delete(pgUserInfoCache, token)
-			}
-		}
-		pgUserInfoCacheLock.Unlock()
+		purgeUserInfoCache(time.Now())
 	}
 }
 
 // fetchPasarGuardUserInfo امضای قبلی را حفظ می‌کند (سازگاری با فراخوانی‌های
 // موجود)؛ اکنون فقط یک wrapper نازک روی نسخه‌ی طبقه‌بندی‌شده است.
 func fetchPasarGuardUserInfo(token string) *pasarGuardUserInfo {
-	_, info := fetchPasarGuardUserInfoClassified(token)
+	_, info, _ := fetchPasarGuardUserInfoClassified(token)
 	return info
 }
 
@@ -2485,31 +1820,38 @@ func fetchPasarGuardUserInfo(token string) *pasarGuardUserInfo {
 // می‌گیرد. نتیجه را از طریق classifyPasarGuardOutcome (تعریف‌شده در
 // firewall.go) به یکی از چهار حالت صریح تبدیل می‌کند — این تنها محل
 // تفسیر خطا/وضعیت HTTP در کل پروژه است.
-func fetchPasarGuardUserInfoClassified(token string) (pgUserState, *pasarGuardUserInfo) {
+// سومین مقدار بازگشتی (infra) مشخص می‌کند که آیا نتیجه یک شکست زیرساختی واقعی
+// (شبکه/timeout/5xx/خطای I/O) است؛ فقط همین‌ها باید به circuit breaker گزارش شوند.
+func fetchPasarGuardUserInfoClassified(token string) (pgUserState, *pasarGuardUserInfo, bool) {
 	url := fmt.Sprintf("%s://127.0.0.1:%s%s%s/info", PASARGUARD_SCHEME, PASARGUARD_PORT, PASARGUARD_SUB_PATH, token)
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Get(url)
 	if err != nil {
-		return classifyPasarGuardOutcome(0, err, nil)
+		state, info := classifyPasarGuardOutcome(0, err, nil)
+		return state, info, true
 	}
 	defer resp.Body.Close()
 
-	// 📌 محدودسازی حافظه: پاسخ /info یک آبجکت کوچک است؛ اگر upstream بیش از
-	// سقف مجاز پاسخ بدهد، این را یک شکست مبهم upstream در نظر می‌گیریم
-	// (نه پردازش یک بدنه‌ی بریده به‌عنوان اطلاعات معتبر کاربر).
-	body, bodyErr := readBoundedBody(resp.Body, maxUpstreamAPIBodyBytes)
-	if bodyErr != nil {
-		return classifyPasarGuardOutcome(resp.StatusCode, nil, nil)
-	}
 	if resp.StatusCode != 200 {
-		return classifyPasarGuardOutcome(resp.StatusCode, nil, nil)
+		state, info := classifyPasarGuardOutcome(resp.StatusCode, nil, nil)
+		return state, info, isPgUpstreamInfraFailure(nil, resp.StatusCode)
+	}
+	body, rerr := readLimited(resp.Body, maxPGInfoBody)
+	if rerr != nil {
+		// بدنه ناقص (I/O) = مشکل زیرساختی؛ بدنه‌ی بیش‌ازحد بزرگ = پاسخ مبهم، نه شکست زیرساخت.
+		if rerr == errBodyTooLarge {
+			logThrottled(&pgInfoOversizeLastLog, time.Minute, "[PasarGuard] پاسخ /info بزرگ‌تر از سقف %d بایت است؛ upstream یا مسیر /info را بررسی کنید.", maxPGInfoBody)
+		}
+		return pgUserStateTransient, nil, rerr != errBodyTooLarge
 	}
 	var info pasarGuardUserInfo
 	if err := json.Unmarshal(body, &info); err != nil {
 		// JSON بدشکل با وجود 200 → یک شکست مبهم upstream است، نه توکن نامعتبر.
-		return classifyPasarGuardOutcome(resp.StatusCode, nil, nil)
+		state, ret := classifyPasarGuardOutcome(resp.StatusCode, nil, nil)
+		return state, ret, false
 	}
-	return classifyPasarGuardOutcome(resp.StatusCode, nil, &info)
+	state, ret := classifyPasarGuardOutcome(resp.StatusCode, nil, &info)
+	return state, ret, false
 }
 
 func gregorianToJalali(gy, gm, gd int) (int, int, int) {
@@ -2593,34 +1935,6 @@ func injectExtraIntoPasarGuardHTML(htmlStr string, extraConfigs []string) string
 }
 
 // 📌 Pipeline: PasarGuard Sub Handler
-// maxUpstreamSubscriptionBodyBytes سقف امن اندازه‌ی بدنه‌ی پاسخ upstream
-// (پنل PasarGuard/x-ui) که خوانده می‌شود — جلوگیری از تخصیص حافظه‌ی
-// نامحدود در صورت پاسخ upstream غیرمنتظره‌ی بسیار حجیم. اگر پاسخ از این
-// سقف فراتر رود، به‌جای تلاش برای JSON-parse یا decode یک سند ناقص/بریده،
-// همان مسیر خطای موجود («Subscription upstream error») برگردانده می‌شود.
-const maxUpstreamSubscriptionBodyBytes = 10 * 1024 * 1024 // 10 MiB
-
-// maxUpstreamAPIBodyBytes سقف امن برای پاسخ‌های API کوچک‌تر upstream
-// (PasarGuard /info، /api/groups/simple، /api/admin/token) — این پاسخ‌ها
-// طبق قرارداد باید JSON کوچک باشند؛ هر چیزی فراتر از این سقف مشکوک است و
-// به‌جای پردازش یک بدنه‌ی احتمالاً بریده، صریحاً fail می‌شود.
-const maxUpstreamAPIBodyBytes = 2 * 1024 * 1024 // 2 MiB
-
-// readBoundedBody یک io.Reader را حداکثر تا maxBytes می‌خواند و اگر بدنه
-// از این سقف فراتر رفته باشد (یعنی بایت اضافی +۱ هم موفق به خواندن شود)،
-// صریحاً خطا برمی‌گرداند — نه truncate خاموش و ادامه‌ی کار با یک بدنه‌ی
-// ناقص.
-func readBoundedBody(r io.Reader, maxBytes int64) ([]byte, error) {
-	limited, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(limited)) > maxBytes {
-		return nil, fmt.Errorf("response body exceeds max allowed size (%d bytes)", maxBytes)
-	}
-	return limited, nil
-}
-
 func handleSubPasarGuard(w http.ResponseWriter, r *http.Request, token string) {
 	setNoCacheHeaders(w)
 	if token == "" {
@@ -2634,10 +1948,13 @@ func handleSubPasarGuard(w http.ResponseWriter, r *http.Request, token string) {
 	// ============================================================
 	firewallDecision := FirewallCheck(r, token)
 	if !firewallDecision.Allow {
-		ct, body := formatBlockResponse(firewallDecision.BlockConfig, requestWantsJSONFormat(r))
-		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(body)
+		blockConfig := strings.TrimSpace(firewallDecision.BlockConfig)
+		if blockConfig == "" {
+			blockConfig = "SUBSCRIPTION_BLOCKED"
+		}
+		_, _ = w.Write([]byte(blockConfig))
 		return
 	}
 
@@ -2646,7 +1963,7 @@ func handleSubPasarGuard(w http.ResponseWriter, r *http.Request, token string) {
 	// 📌 خطای NewRequest دیگر نادیده گرفته نمی‌شود: این یک باگ مستقل بود
 	// (nil-pointer panic روی حلقه‌ی کپی هدر در ادامه) — کاملاً مجزا از
 	// موضوع Circuit Breaker، چون این خط قبل از هر تعاملی با breaker اجرا می‌شود.
-	req, err := http.NewRequest("GET", upstreamURL, nil)
+	req, err := http.NewRequestWithContext(r.Context(), "GET", upstreamURL, nil)
 	if err != nil {
 		log.Printf("[PasarGuard] ساخت درخواست upstream ناموفق بود: %v", err)
 		http.Error(w, "Subscription upstream error", http.StatusBadGateway)
@@ -2712,6 +2029,10 @@ func handleSubPasarGuard(w http.ResponseWriter, r *http.Request, token string) {
 
 	resp, err := client.Do(req)
 	if err != nil {
+		if r.Context().Err() != nil {
+			// کلاینت قطع کرده؛ شکست upstream نیست (defer بالا حق تماس breaker را آزاد می‌کند).
+			return
+		}
 		pgCircuitBreaker.RecordResult(false)
 		consumed = true
 		http.Error(w, "Subscription upstream error", http.StatusBadGateway)
@@ -2724,17 +2045,10 @@ func handleSubPasarGuard(w http.ResponseWriter, r *http.Request, token string) {
 	consumed = true
 	defer resp.Body.Close()
 
-	// 📌 محدودسازی اندازه‌ی خواندن بدنه: اگر پاسخ upstream بیش از سقف مجاز
-	// باشد، به‌جای پردازش یک بدنه‌ی بریده/ناقص (که می‌تواند JSON نامعتبر یا
-	// base64 نیمه‌کاره تولید کند)، صریحاً fail می‌شویم — نه truncate خاموش.
-	bodyBytes, bodyErr := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamSubscriptionBodyBytes+1))
-	if bodyErr != nil {
-		log.Printf("[PasarGuard] خواندن پاسخ upstream ناموفق بود: %v", bodyErr)
-		http.Error(w, "Subscription upstream error", http.StatusBadGateway)
-		return
-	}
-	if len(bodyBytes) > maxUpstreamSubscriptionBodyBytes {
-		log.Printf("[PasarGuard] پاسخ upstream بیش از سقف مجاز (%d بایت) بود؛ رد شد", len(bodyBytes))
+	bodyBytes, readErr := readLimited(resp.Body, maxSubUpstreamBody)
+	if readErr != nil {
+		// هرگز بدنه‌ی ناقص/بیش‌ازحد بزرگ به‌عنوان ساب کامل تحویل داده نمی‌شود.
+		log.Printf("[PasarGuard] خواندن پاسخ upstream ناموفق/بیش‌ازحد: %v", readErr)
 		http.Error(w, "Subscription upstream error", http.StatusBadGateway)
 		return
 	}
@@ -2764,10 +2078,8 @@ func handleSubPasarGuard(w http.ResponseWriter, r *http.Request, token string) {
 		}
 	}
 
-	var extraConfigs []string
-	if userIsActive {
-		extraConfigs = getCachedConfigsForDay(purchaseDay)
-	}
+	// 📌 موتور Z: انتخاب لینک‌های اضافه بر اساس روز خرید + تاریخ انقضا (cycle_end)
+	extraConfigs := getExtraConfigsForUser(userInfo, userIsActive, purchaseDay)
 
 	var warningCfg string
 	if firewallDecision.AdminWarn {
@@ -2789,20 +2101,6 @@ func handleSubPasarGuard(w http.ResponseWriter, r *http.Request, token string) {
 		w.Header().Set("Content-Type", ct)
 		w.WriteHeader(resp.StatusCode)
 		w.Write([]byte(injectExtraIntoPasarGuardHTML(string(bodyBytes), htmlExtraConfigs)))
-		return
-	}
-
-	if looksLikeJSONResponse(bodyBytes, ct) {
-		if injected, ok := injectExtraIntoSingBoxJSON(bodyBytes, extraConfigs, warningCfg); ok {
-			bodyBytes = injected
-		}
-		if ct == "" {
-			ct = "application/json; charset=utf-8"
-		}
-		copySubscriptionHeaders(w.Header(), resp.Header)
-		w.Header().Set("Content-Type", ct)
-		w.WriteHeader(resp.StatusCode)
-		w.Write(bodyBytes)
 		return
 	}
 
@@ -2889,8 +2187,8 @@ func getPasarGuardAdminToken(forceRefresh bool) string {
 		if resp.StatusCode != 200 {
 			return "", nil
 		}
-		body, bodyErr := readBoundedBody(resp.Body, maxUpstreamAPIBodyBytes)
-		if bodyErr != nil {
+		body, rerr := readLimited(resp.Body, maxPGAdminBody)
+		if rerr != nil {
 			return "", nil
 		}
 		var tok struct {
@@ -2951,8 +2249,8 @@ func getPasarGuardGroups() []pgGroupSimple {
 		return nil
 	}
 
-	body, bodyErr := readBoundedBody(resp.Body, maxUpstreamAPIBodyBytes)
-	if bodyErr != nil {
+	body, rerr := readLimited(resp.Body, maxPGAdminBody)
+	if rerr != nil {
 		return nil
 	}
 	var parsed struct {
@@ -2997,19 +2295,24 @@ func basicAuthUser(w http.ResponseWriter, r *http.Request) (string, bool) {
 }
 
 type LinkRow struct {
-	ID            int
-	Title         string
-	URL           string
-	Inbounds      string
-	PoolName      string
-	RotationHours int
-	Active        bool
-	Updated       string
+	ID              int
+	Title           string
+	URL             string
+	Inbounds        string
+	PoolName        string
+	RotationHours   int
+	Active          bool
+	Updated         string
+	CycleEnd        string
+	CycleEndJalali  string
+	CycleBadge      string
+	CycleBadgeClass string
 }
 
 type LinkGroup struct {
-	Label string
-	Links []LinkRow
+	Label     string
+	Links     []LinkRow
+	CycleWarn string
 }
 
 type SchedRow struct {
@@ -3044,15 +2347,16 @@ type FirewallConsoleData struct {
 }
 
 type ConsoleData struct {
-	Username     string
-	Groups       []LinkGroup
-	Scheds       []SchedRow
-	Categories   []string
-	IsPasarGuard bool
-	PGGroups     []pgGroupSimple
-	PanelLabel   string
-	DayOptions   []int
-	Firewall     FirewallConsoleData // 🛡️ اضافه شدن فایروال به Data
+	Username          string
+	Groups            []LinkGroup
+	Scheds            []SchedRow
+	Categories        []string
+	IsPasarGuard      bool
+	PGGroups          []pgGroupSimple
+	PanelLabel        string
+	DayOptions        []int
+	Firewall          FirewallConsoleData // 🛡️ اضافه شدن فایروال به Data
+	CycleDefaultsJSON template.JS
 }
 
 // 🛡️ توابع Helper پنل فایروال
@@ -3478,7 +2782,7 @@ body { background-color: #f8f9fa; font-family: Tahoma, sans-serif; }
 <div class="col-md-8"><input type="text" name="title" class="form-control" placeholder="عنوان" required></div>
 <div class="col-md-4">
 {{if .IsPasarGuard}}
-  <select name="target_inbounds" class="form-select" required>
+  <select name="target_inbounds" id="add_target_inbounds" class="form-select" required>
     <option value="all">همه (all)</option>
     {{range $d := .DayOptions}}<option value="{{$d}}">روز {{$d}} شمسی</option>{{end}}
   </select>
@@ -3497,6 +2801,22 @@ body { background-color: #f8f9fa; font-family: Tahoma, sans-serif; }
   <input type="number" name="rotation_hours" class="form-control" value="0" min="0" step="1" placeholder="مثلا 300 برای 5 ساعت">
   <small class="text-muted">۰ یعنی استفاده از مقدار پیش‌فرض ۱ دقیقه.</small>
 </div>
+{{if .IsPasarGuard}}
+<div class="col-md-6">
+  <label class="form-label">دوره‌ی لینک</label>
+  <select name="cycle_slot" id="add_cycle_slot" class="form-select">
+    <option value="">بدون تاریخ پایان (رفتار قدیمی)</option>
+    <option value="prev">دوره‌ی فعلی / در حال انقضا (قبلی)</option>
+    <option value="next">دوره‌ی ماه بعد (جدید)</option>
+  </select>
+  <small class="text-muted">با انتخاب روز و دوره، تاریخ پایان خودکار پر می‌شود.</small>
+</div>
+<div class="col-md-6">
+  <label class="form-label">تاریخ پایان دوره (میلادی)</label>
+  <input type="date" name="cycle_end" id="add_cycle_end" class="form-control">
+  <small class="text-muted">آخرین روزی که کانفیگ‌های این لینک زنده‌اند (تا ۲۳:۵۹ تهران). خالی = رفتار قدیمی.</small>
+</div>
+{{end}}
 <div class="col-md-12"><textarea name="urls" class="form-control" rows="3" placeholder="هر لینک در یک خط" required></textarea></div>
 <div class="col-md-12 text-end"><button type="submit" class="btn btn-success px-4">ذخیره و آپدیت کش</button></div>
 </form>
@@ -3506,12 +2826,12 @@ body { background-color: #f8f9fa; font-family: Tahoma, sans-serif; }
 {{range .Groups}}
 <div class="card mb-3 border-start border-4 border-info">
 <div class="card-header bg-light d-flex justify-content-between align-items-center">
-<h5 class="mb-0">📌 {{.Label}}</h5>
+<h5 class="mb-0">📌 {{.Label}}{{if .CycleWarn}} <span class="badge bg-warning text-dark ms-2">⚠️ {{.CycleWarn}}</span>{{end}}</h5>
 <span class="badge bg-info text-dark">{{len .Links}} لینک</span>
 </div>
 <div class="card-body p-0">
 <table class="table table-hover align-middle mb-0">
-<thead><tr><th>#</th><th>عنوان</th><th>URL</th><th>استخر</th><th>چرخش (دقیقه)</th><th>وضعیت</th><th>بروزرسانی</th><th>عملیات</th></tr></thead>
+<thead><tr><th>#</th><th>عنوان</th><th>URL</th><th>استخر</th><th>چرخش (دقیقه)</th><th>پایان دوره</th><th>وضعیت</th><th>بروزرسانی</th><th>عملیات</th></tr></thead>
 <tbody>
 {{range .Links}}
 <tr>
@@ -3532,10 +2852,19 @@ body { background-color: #f8f9fa; font-family: Tahoma, sans-serif; }
   <span class="text-muted">—</span>
 {{end}}
 </td>
+<td>
+{{if .CycleEnd}}
+  <div><code>{{.CycleEnd}}</code></div>
+  {{if .CycleEndJalali}}<small class="text-muted">{{.CycleEndJalali}}</small>{{end}}
+  {{if .CycleBadge}}<div><span class="badge {{.CycleBadgeClass}}">{{.CycleBadge}}</span></div>{{end}}
+{{else}}
+  <span class="text-muted">قدیمی</span>
+{{end}}
+</td>
 <td>{{if .Active}}<span class="badge bg-success">فعال</span>{{else}}<span class="badge bg-secondary">غیرفعال</span>{{end}}</td>
 <td><small>{{.Updated}}</small></td>
 <td>
-<button type="button" class="btn btn-sm btn-outline-primary me-1" onclick="openEditModal({{.ID}}, {{.Title}}, {{.URL}}, {{.Inbounds}}, {{.PoolName}}, {{.RotationHours}})">ویرایش</button>
+<button type="button" class="btn btn-sm btn-outline-primary me-1" onclick="openEditModal({{.ID}}, {{.Title}}, {{.URL}}, {{.Inbounds}}, {{.PoolName}}, {{.RotationHours}}, {{.CycleEnd}})">ویرایش</button>
 <form method="post" action="/aggr-console/toggle/{{.ID}}" style="display:inline"><button type="submit" class="btn btn-sm btn-outline-warning me-1">تغییر وضعیت</button></form>
 <form method="post" action="/aggr-console/delete/{{.ID}}" onsubmit="return confirm('حذف شود؟')" style="display:inline"><button type="submit" class="btn btn-sm btn-outline-danger">حذف</button></form>
 </td>
@@ -3561,10 +2890,14 @@ body { background-color: #f8f9fa; font-family: Tahoma, sans-serif; }
 <div class="col-md-12"><label class="form-label">آدرس URL</label><input type="url" name="url" id="modal_url" class="form-control" required></div>
 <div class="col-md-6"><label class="form-label">نام دسته/استخر</label><input type="text" name="pool_name" id="modal_pool_name" class="form-control" placeholder="اختیاری"></div>
 <div class="col-md-6"><label class="form-label">زمان چرخش (به دقیقه)</label><input type="number" name="rotation_hours" id="modal_rotation_hours" class="form-control" min="0" step="1" value="0"></div>
+{{if .IsPasarGuard}}
+<div class="col-md-6"><label class="form-label">دوره‌ی لینک (پر کردن خودکار تاریخ)</label><select name="cycle_slot" id="modal_cycle_slot" class="form-select"><option value="">—</option><option value="prev">دوره‌ی فعلی / در حال انقضا (قبلی)</option><option value="next">دوره‌ی ماه بعد (جدید)</option></select></div>
+<div class="col-md-6"><label class="form-label">تاریخ پایان دوره (میلادی)</label><input type="date" name="cycle_end" id="modal_cycle_end" class="form-control"><small class="text-muted">خالی = رفتار قدیمی</small></div>
+{{end}}
 </div>
 <div class="modal-footer">
 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">انصراف</button>
-<button type="submit" class="btn primary">ذخیره تغییرات</button>
+<button type="submit" class="btn btn-primary">ذخیره تغییرات</button>
 </div>
 </form>
 </div></div></div>
@@ -3609,13 +2942,17 @@ $(document).ready(function() {
 		initialValue: false
 	});
 });
-function openEditModal(id, title, url, inbounds, poolName, rotationHours) {
+function openEditModal(id, title, url, inbounds, poolName, rotationHours, cycleEnd) {
 	document.getElementById('modal_link_id').value = id;
 	document.getElementById('modal_title').value = title;
 	document.getElementById('modal_url').value = url;
 	document.getElementById('modal_inbounds').value = inbounds;
 	document.getElementById('modal_pool_name').value = poolName || '';
 	document.getElementById('modal_rotation_hours').value = Number.isFinite(Number(rotationHours)) ? Number(rotationHours) : 0;
+	var ceEl = document.getElementById('modal_cycle_end');
+	if (ceEl) { ceEl.value = cycleEnd || ''; }
+	var csEl = document.getElementById('modal_cycle_slot');
+	if (csEl) { csEl.value = ''; }
 	var myModal = new bootstrap.Modal(document.getElementById('editModal'));
 	myModal.show();
 }
@@ -3623,6 +2960,30 @@ function openEditModal(id, title, url, inbounds, poolName, rotationHours) {
 // ============================================================
 // AJAX Functions for Firewall Dashboard
 // ============================================================
+var cycleDefaults = {{.CycleDefaultsJSON}};
+function cycleAutoFill(dayVal, slot, targetId) {
+    var el = document.getElementById(targetId);
+    if (!el || !slot) return;
+    var d = cycleDefaults[String(parseInt(dayVal, 10))];
+    if (!d) return;
+    el.value = (slot === 'next') ? d.next : d.prev;
+}
+(function () {
+    var daySel = document.getElementById('add_target_inbounds');
+    var slotSel = document.getElementById('add_cycle_slot');
+    if (daySel && slotSel) {
+        var applyAdd = function () { cycleAutoFill(daySel.value, slotSel.value, 'add_cycle_end'); };
+        daySel.addEventListener('change', applyAdd);
+        slotSel.addEventListener('change', applyAdd);
+    }
+    var mSlot = document.getElementById('modal_cycle_slot');
+    if (mSlot) {
+        mSlot.addEventListener('change', function () {
+            cycleAutoFill(document.getElementById('modal_inbounds').value, mSlot.value, 'modal_cycle_end');
+        });
+    }
+})();
+
 function showFirewallAlert(message, success) {
     const box = document.getElementById('firewall-alert');
     if (!box) return;
@@ -3816,13 +3177,13 @@ func normalizeInboundKey(s string) string {
 var tmpl = template.Must(template.New("console").Parse(consoleTmpl))
 
 func renderConsole(w http.ResponseWriter, r *http.Request, username string) {
-	rows, _ := db.Query("SELECT id, title, url, COALESCE(target_inbounds,'all'), COALESCE(pool_name,''), COALESCE(rotation_hours,0), COALESCE(is_active,1), COALESCE(last_updated,'-') FROM main_links ORDER BY id DESC")
+	rows, _ := db.Query("SELECT id, title, url, COALESCE(target_inbounds,'all'), COALESCE(pool_name,''), COALESCE(rotation_hours,0), COALESCE(is_active,1), COALESCE(last_updated,'-'), COALESCE(cycle_end,'') FROM main_links ORDER BY id DESC")
 	byGroup := map[string][]LinkRow{}
 	if rows != nil {
 		for rows.Next() {
 			var l LinkRow
 			var active int
-			if err := rows.Scan(&l.ID, &l.Title, &l.URL, &l.Inbounds, &l.PoolName, &l.RotationHours, &active, &l.Updated); err != nil {
+			if err := rows.Scan(&l.ID, &l.Title, &l.URL, &l.Inbounds, &l.PoolName, &l.RotationHours, &active, &l.Updated, &l.CycleEnd); err != nil {
 				continue
 			}
 			l.Active = active != 0
@@ -3862,7 +3223,11 @@ func renderConsole(w http.ResponseWriter, r *http.Request, username string) {
 		if strings.EqualFold(k, "all") {
 			label = "عمومی (همه‌ی " + unitLabel + "‌ها)"
 		}
-		groups = append(groups, LinkGroup{Label: label, Links: byGroup[k]})
+		groups = append(groups, LinkGroup{
+			Label:     label,
+			Links:     byGroup[k],
+			CycleWarn: annotateCycleGroup(byGroup[k], civilDay(time.Now()), strings.EqualFold(PANEL_TYPE, "pasarguard") && !strings.EqualFold(k, "all")),
+		})
 	}
 
 	srows, _ := db.Query("SELECT id, category_name, target_inbound, COALESCE(valid_from,''), COALESCE(valid_to,'') FROM category_schedules ORDER BY id DESC")
@@ -3881,9 +3246,11 @@ func renderConsole(w http.ResponseWriter, r *http.Request, username string) {
 	var pgGroups []pgGroupSimple
 	var categories []string
 	var dayOptions []int
+	cycleDefaultsJSON := template.JS("{}")
 	if isPG {
 		panelLabel = "PasarGuard"
 		pgGroups = getPasarGuardGroups()
+		cycleDefaultsJSON = buildCycleDefaultsJSON(civilDay(time.Now()), getCycleSettings().CycleDays)
 		for d := 1; d <= 31; d++ {
 			dayOptions = append(dayOptions, d)
 		}
@@ -3900,33 +3267,53 @@ func renderConsole(w http.ResponseWriter, r *http.Request, username string) {
 	firewallData.Settings = getFirewallSettings()
 
 	data := ConsoleData{
-		Username:     username,
-		Groups:       groups,
-		Scheds:       scheds,
-		Categories:   categories,
-		IsPasarGuard: isPG,
-		PGGroups:     pgGroups,
-		PanelLabel:   panelLabel,
-		DayOptions:   dayOptions,
-		Firewall:     firewallData,
+		Username:          username,
+		Groups:            groups,
+		Scheds:            scheds,
+		Categories:        categories,
+		IsPasarGuard:      isPG,
+		PGGroups:          pgGroups,
+		PanelLabel:        panelLabel,
+		DayOptions:        dayOptions,
+		CycleDefaultsJSON: cycleDefaultsJSON,
+		Firewall:          firewallData,
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	tmpl.Execute(w, data)
 }
 
+// normalizeHostPort میزبان[:پورت] را برای مقایسه‌ی دقیق نرمال می‌کند (حروف کوچک، حذف پورت پیش‌فرض).
+func normalizeHostPort(h string) string {
+	h = strings.ToLower(strings.TrimSpace(h))
+	if h == "" {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(h)
+	if err != nil {
+		return h
+	}
+	if port == "" || port == "80" || port == "443" {
+		return host
+	}
+	return host + ":" + port
+}
+
+// checkCSRF: تطبیق «دقیق» میزبان Origin/Referer با Host درخواست (بدون پذیرفتن زیردامنه‌ها)
+// و رد درخواست‌هایی که مرورگر آن‌ها را cross-site اعلام کرده است.
 func checkCSRF(r *http.Request) bool {
-	requestHost := strings.TrimSpace(r.Host)
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		return false
+	}
+	requestHost := normalizeHostPort(r.Host)
 	if requestHost == "" {
 		return false
 	}
 
-	if parsedHost, err := url.Parse("http://" + requestHost); err == nil && parsedHost.Hostname() != "" {
-		requestHost = strings.ToLower(parsedHost.Hostname())
-	} else {
-		requestHost = strings.ToLower(strings.TrimSpace(requestHost))
-	}
-	if requestHost == "" {
-		return false
+	allowedExtra := make(map[string]bool)
+	for _, h := range strings.Split(SUB_AGG_ALLOWED_ORIGINS, ",") {
+		if n := normalizeHostPort(h); n != "" {
+			allowedExtra[n] = true
+		}
 	}
 
 	originMatches := func(raw string) bool {
@@ -3935,14 +3322,11 @@ func checkCSRF(r *http.Request) bool {
 			return false
 		}
 		u, err := url.Parse(raw)
-		if err != nil || u.Hostname() == "" {
+		if err != nil || u.Host == "" {
 			return false
 		}
-		hostname := strings.ToLower(strings.TrimSpace(u.Hostname()))
-		if hostname == requestHost {
-			return true
-		}
-		return strings.HasSuffix(hostname, "."+requestHost)
+		n := normalizeHostPort(u.Host)
+		return n == requestHost || allowedExtra[n]
 	}
 
 	if o := r.Header.Get("Origin"); o != "" {
@@ -3963,6 +3347,9 @@ func handleConsole(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "POST" && !checkCSRF(r) {
 		http.Error(w, "CSRF validation failed", http.StatusForbidden)
 		return
+	}
+	if r.Method == "POST" {
+		r.Body = http.MaxBytesReader(w, r.Body, maxAdminFormBody)
 	}
 
 	switch {
@@ -4098,6 +3485,7 @@ func handleConsole(w http.ResponseWriter, r *http.Request) {
 		results := make([]userinfoResult, len(req.Tokens))
 
 		var wg sync.WaitGroup
+		batchSem := make(chan struct{}, 8) // حداکثر ۸ worker هم‌زمان به‌ازای هر batch
 		for i, rawToken := range req.Tokens {
 			token := strings.TrimSpace(rawToken)
 			if token == "" || len(token) > maxTokenLen {
@@ -4105,9 +3493,11 @@ func handleConsole(w http.ResponseWriter, r *http.Request) {
 				results[i] = userinfoResult{State: string(pgUserStateTransient)}
 				continue
 			}
+			batchSem <- struct{}{}
 			wg.Add(1)
 			go func(idx int, tok string) {
 				defer wg.Done()
+				defer func() { <-batchSem }()
 				// 📌 دفاع لایه‌دوم: حتی بعد از اصلاح sfGroup برای عدم
 				// دوباره-panic زدن، این گوروتین خام مستقل یک recover
 				// مخصوص خودش هم دارد تا هر مسیر آینده‌ای که ممکن است
@@ -4166,6 +3556,11 @@ func handleConsole(w http.ResponseWriter, r *http.Request) {
 			}
 			rotationHours = parsed
 		}
+		cycleEnd, cycleErr := normalizeCycleEndInput(r.FormValue("cycle_end"), r.FormValue("cycle_slot"), inbounds)
+		if cycleErr != nil {
+			http.Error(w, cycleErr.Error(), http.StatusBadRequest)
+			return
+		}
 		lines := strings.Split(urls, "\n")
 		nowStr := time.Now().Format("2006-01-02 15:04")
 		for idx, u := range lines {
@@ -4178,8 +3573,8 @@ func handleConsole(w http.ResponseWriter, r *http.Request) {
 				itemTitle = fmt.Sprintf("%s #%d", title, idx+1)
 			}
 			if _, err := db.Exec(
-				"INSERT INTO main_links (title, url, target_inbounds, pool_name, rotation_hours, is_active, last_updated) VALUES (?, ?, ?, ?, ?, 1, ?)",
-				itemTitle, u, inbounds, poolName, rotationHours, nowStr,
+				"INSERT INTO main_links (title, url, target_inbounds, pool_name, rotation_hours, cycle_end, is_active, last_updated) VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
+				itemTitle, u, inbounds, poolName, rotationHours, cycleEnd, nowStr,
 			); err != nil {
 				log.Printf("[Console] افزودن لینک ناموفق بود: %v", err)
 			}
@@ -4205,10 +3600,15 @@ func handleConsole(w http.ResponseWriter, r *http.Request) {
 			}
 			rotationHours = parsed
 		}
+		cycleEnd, cycleErr := normalizeCycleEndInput(r.FormValue("cycle_end"), r.FormValue("cycle_slot"), inbounds)
+		if cycleErr != nil {
+			http.Error(w, cycleErr.Error(), http.StatusBadRequest)
+			return
+		}
 		nowStr := time.Now().Format("2006-01-02 15:04")
 		if _, err := db.Exec(
-			"UPDATE main_links SET title=?, url=?, target_inbounds=?, pool_name=?, rotation_hours=?, last_updated=? WHERE id=?",
-			title, urlVal, inbounds, poolName, rotationHours, nowStr, id,
+			"UPDATE main_links SET title=?, url=?, target_inbounds=?, pool_name=?, rotation_hours=?, cycle_end=?, last_updated=? WHERE id=?",
+			title, urlVal, inbounds, poolName, rotationHours, cycleEnd, nowStr, id,
 		); err != nil {
 			log.Printf("[Console] ویرایش لینک ناموفق بود: %v", err)
 		}
@@ -4330,24 +3730,19 @@ func handleSub(w http.ResponseWriter, r *http.Request, subID string) {
 	// ============================================================
 	firewallDecision := FirewallCheck(r, subID)
 	if !firewallDecision.Allow {
-		ct, body := formatBlockResponse(firewallDecision.BlockConfig, requestWantsJSONFormat(r))
-		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(body)
+		blockConfig := strings.TrimSpace(firewallDecision.BlockConfig)
+		if blockConfig == "" {
+			blockConfig = "SUBSCRIPTION_BLOCKED"
+		}
+		_, _ = w.Write([]byte(blockConfig))
 		return
 	}
 
 	cfg := getXUIConfig()
 	sanaeiURL := fmt.Sprintf("https://127.0.0.1:%s%s%s", cfg.Port, cfg.Path, subID)
-	// 📌 خطای NewRequest دیگر نادیده گرفته نمی‌شود: نادیده‌گرفتن آن یعنی
-	// دسترسی به req نامعتبر (nil) در ادامه‌ی تابع (nil-pointer panic روی
-	// req.Header). مسیر موفق کاملاً بدون تغییر باقی می‌ماند.
-	req, reqErr := http.NewRequest("GET", sanaeiURL, nil)
-	if reqErr != nil {
-		log.Printf("[XUI] ساخت درخواست upstream ناموفق بود: %v", reqErr)
-		http.Error(w, "Subscription upstream error", http.StatusBadGateway)
-		return
-	}
+	req, _ := http.NewRequest("GET", sanaeiURL, nil)
 
 	wantsHTML := strings.Contains(r.Header.Get("Accept"), "text/html") || r.URL.Query().Get("html") == "1"
 
@@ -4384,17 +3779,9 @@ func handleSub(w http.ResponseWriter, r *http.Request, subID string) {
 	}
 	defer resp.Body.Close()
 
-	// 📌 محدودسازی اندازه‌ی خواندن بدنه (همان سقف و همان منطق fail-safe
-	// استفاده‌شده در handleSubPasarGuard): یک بدنه‌ی بریده/ناقص هرگز
-	// به‌عنوان ساب‌اسکریپشن کامل پردازش نمی‌شود.
-	bodyBytes, bodyErr := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamSubscriptionBodyBytes+1))
-	if bodyErr != nil {
-		log.Printf("[XUI] خواندن پاسخ upstream ناموفق بود: %v", bodyErr)
-		http.Error(w, "Subscription upstream error", http.StatusBadGateway)
-		return
-	}
-	if len(bodyBytes) > maxUpstreamSubscriptionBodyBytes {
-		log.Printf("[XUI] پاسخ upstream بیش از سقف مجاز (%d بایت) بود؛ رد شد", len(bodyBytes))
+	bodyBytes, readErr := readLimited(resp.Body, maxSubUpstreamBody)
+	if readErr != nil {
+		log.Printf("[x-ui] خواندن پاسخ upstream ناموفق/بیش‌ازحد: %v", readErr)
 		http.Error(w, "Subscription upstream error", http.StatusBadGateway)
 		return
 	}
@@ -4430,20 +3817,6 @@ func handleSub(w http.ResponseWriter, r *http.Request, subID string) {
 		w.Header().Set("Content-Type", ct)
 		w.WriteHeader(resp.StatusCode)
 		w.Write([]byte(injectExtraIntoSanaeiHTML(string(bodyBytes), htmlExtraConfigs)))
-		return
-	}
-
-	if looksLikeJSONResponse(bodyBytes, ct) {
-		if injected, ok := injectExtraIntoSingBoxJSON(bodyBytes, extraConfigs, warningCfg); ok {
-			bodyBytes = injected
-		}
-		if ct == "" {
-			ct = "application/json; charset=utf-8"
-		}
-		copySubscriptionHeaders(w.Header(), resp.Header)
-		w.Header().Set("Content-Type", ct)
-		w.WriteHeader(resp.StatusCode)
-		w.Write(bodyBytes)
 		return
 	}
 
@@ -4487,6 +3860,13 @@ func masterHandler(w http.ResponseWriter, r *http.Request) {
 		pgPath := normalizeURIPath(PASARGUARD_SUB_PATH)
 		if strings.HasPrefix(r.URL.Path, pgPath) {
 			token := strings.TrimPrefix(r.URL.Path, pgPath)
+			// یک «/» انتهایی نادیده گرفته می‌شود تا `tok` و `tok/` یک موجودیت فایروال باشند.
+			token = strings.TrimSuffix(token, "/")
+			// 📌 توکن نامعتبر قبل از فایروال، DB و upstream رد می‌شود (جلوگیری از آلودگی DB/RAM).
+			if !isValidSubToken(token) {
+				http.NotFound(w, r)
+				return
+			}
 			handleSubPasarGuard(w, r, token)
 			return
 		}
@@ -4568,6 +3948,7 @@ func main() {
 	log.Printf("🛡️ Firewall Anti-Sharing GC started.")
 
 	PANEL_TYPE = detectPanelType()
+	logIPSourceMode()
 
 	if strings.EqualFold(PANEL_TYPE, "pasarguard") {
 		log.Printf("🧩 حالت پنل: PasarGuard (Port=%s Path=%s Scheme=%s)", PASARGUARD_PORT, normalizeURIPath(PASARGUARD_SUB_PATH), PASARGUARD_SCHEME)
