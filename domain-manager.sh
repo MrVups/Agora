@@ -424,11 +424,14 @@ remove_domain() {
     if [[ -d "/etc/letsencrypt/live/$domain" ]]; then
         read -rp "آیا گواهی SSL دامنه‌ی $domain هم از Certbot پاک شود؟ (y/N): " del_cert
         if [[ "$del_cert" =~ ^[Yy]$ ]]; then
-            certbot delete --cert-name "$domain" || true
+            certbot delete --non-interactive --cert-name "$domain" || true
         fi
     fi
 }
 
+# ==============================================================================
+# عملیات ۳: مشاهده‌ی لیست دامنه‌های فعال
+# ==============================================================================
 list_domains() {
     echo ""
     echo -e "${CYAN}=== دامنه‌های فعال در Nginx ===${NC}"
@@ -436,6 +439,79 @@ list_domains() {
     echo ""
     echo -e "${CYAN}=== VirtualHostهای فعال در Apache (پورت 8080) ===${NC}"
     apache2ctl -S 2>/dev/null | grep -E "8080|namevhost|alias" || true
+}
+
+# ==============================================================================
+# عملیات ۴: بررسی و پاک‌سازی گواهی‌های SSL منقضی یا بی‌استفاده (دو فازی)
+# ==============================================================================
+cleanup_certs() {
+    echo ""
+    echo -e "${BOLD}==================================================${NC}"
+    echo -e "${BOLD}  فاز ۱: بررسی وضعیت گواهی‌های SSL (بدون تغییر)${NC}"
+    echo -e "${BOLD}==================================================${NC}"
+
+    if [[ ! -d /etc/letsencrypt/live ]]; then
+        info "هیچ گواهی Certbot روی سرور وجود ندارد."
+        return 0
+    fi
+
+    local removable=()
+    local cert_dir cert_name cert_file is_expired in_nginx
+
+    for cert_dir in /etc/letsencrypt/live/*/; do
+        [[ -d "$cert_dir" ]] || continue
+        cert_name=$(basename "$cert_dir")
+        cert_file="${cert_dir}fullchain.pem"
+        [[ -f "$cert_file" ]] || continue
+
+        is_expired=0
+        if ! openssl x509 -checkend 0 -noout -in "$cert_file" >/dev/null 2>&1; then
+            is_expired=1
+        fi
+
+        in_nginx=0
+        if grep -rnq "/etc/letsencrypt/live/${cert_name}/" "$NGINX_CONF_DIR"/ 2>/dev/null; then
+            in_nginx=1
+        fi
+
+        if [[ $is_expired -eq 0 && $in_nginx -eq 1 ]]; then
+            ok "$cert_name → سالم و فعال در Nginx"
+        elif [[ $is_expired -eq 1 && $in_nginx -eq 1 ]]; then
+            warn "$cert_name → منقضی شده اما هنوز در Nginx استفاده می‌شود! (ابتدا با گزینه‌ی ۲ دامنه را حذف کنید)"
+        elif [[ $is_expired -eq 1 && $in_nginx -eq 0 ]]; then
+            err "$cert_name → منقضی و بدون استفاده در Nginx (آماده‌ی حذف)"
+            removable+=("$cert_name")
+        else
+            warn "$cert_name → معتبر اما بدون استفاده در Nginx (آماده‌ی حذف)"
+            removable+=("$cert_name")
+        fi
+    done
+
+    echo ""
+    if [[ ${#removable[@]} -eq 0 ]]; then
+        ok "هیچ گواهی منقضی یا بی‌استفاده‌ای برای پاک‌سازی وجود ندارد."
+        return 0
+    fi
+
+    echo -e "${BOLD}گواهی‌های قابل حذف از Certbot (برای جلوگیری از توقف بی‌مورد Nginx هنگام تمدید):${NC}"
+    for c in "${removable[@]}"; do
+        echo "  • $c"
+    done
+    echo ""
+
+    read -rp "آیا گواهی‌های لیست بالا از Certbot حذف شوند؟ (yes/NO): " confirm
+    if [[ "$confirm" != "yes" ]]; then
+        info "عملیات لغو شد؛ هیچ گواهی حذف نشد."
+        return 0
+    fi
+
+    for c in "${removable[@]}"; do
+        if certbot delete --non-interactive --cert-name "$c"; then
+            ok "گواهی $c با موفقیت از Certbot حذف شد."
+        else
+            err "حذف گواهی $c با خطا مواجه شد."
+        fi
+    done
 }
 
 # ==============================================================================
@@ -455,12 +531,14 @@ while true; do
     echo "  1) افزودن دامنه‌ی جدید (فاز ۱: بررسی ← تأیید ← فاز ۲: اجرا)"
     echo "  2) حذف دامنه‌ی قدیمی (فاز ۱: گزارش فایل‌ها ← تأیید ← فاز ۲: حذف)"
     echo "  3) مشاهده‌ی لیست دامنه‌های فعال"
+    echo "  4) بررسی و پاک‌سازی گواهی‌های SSL منقضی یا بی‌استفاده"
     echo "  0) خروج"
-    read -rp "انتخاب کنید [0-3]: " choice
+    read -rp "انتخاب کنید [0-4]: " choice
     case "$choice" in
         1) add_domain ;;
         2) remove_domain ;;
         3) list_domains ;;
+        4) cleanup_certs ;;
         0) exit 0 ;;
         *) warn "گزینه‌ی نامعتبر." ;;
     esac
