@@ -4,7 +4,7 @@
 # A menu-driven installer/manager that automates every manual step and
 # gotcha discovered while deploying this project (Apache/Nginx conflicts,
 # Docker Nginx + Apache 8080 dual-layer architecture, CGO builds,
-# PasarGuard auto-config, security hardening, etc).
+# PasarGuard auto-config, backup cleanup, security hardening, etc).
 #
 # Usage:
 #   sudo bash panel-manager.sh
@@ -624,6 +624,44 @@ EOF
 # PasarGuard-specific automation
 # ---------------------------------------------------------------------------
 
+ensure_pasarguard_backup_cleanup() {
+  local backup_dir="/opt/pasarguard/backup"
+  local cron_tag="# agora-pasarguard-backup-cleanup"
+  local cron_line="0 0 * * * [ -d ${backup_dir} ] && find ${backup_dir} -maxdepth 1 -type f -name '*.zip' -mtime +7 -delete ${cron_tag}"
+
+  if ! command -v crontab >/dev/null 2>&1; then
+    warn "crontab command not found; skipping PasarGuard backup cleanup cron."
+    return 0
+  fi
+
+  if [ ! -d "/opt/pasarguard" ] && [ ! -d "$backup_dir" ]; then
+    info "PasarGuard directory (/opt/pasarguard) not found; skipping backup cleanup cron."
+    return 0
+  fi
+
+  local current_cron
+  current_cron=$(crontab -l 2>/dev/null || true)
+
+  if echo "$current_cron" | grep -qE "find[[:space:]]+${backup_dir}.*-mtime"; then
+    ok "PasarGuard backup cleanup cron already exists; skipping."
+    return 0
+  fi
+
+  local tmp_cron
+  tmp_cron=$(mktemp)
+  if [ -n "$current_cron" ]; then
+    printf '%s\n' "$current_cron" > "$tmp_cron"
+  fi
+  printf '%s\n' "$cron_line" >> "$tmp_cron"
+
+  if crontab "$tmp_cron"; then
+    ok "Added daily cron job to clean PasarGuard backups older than 7 days (${backup_dir})."
+  else
+    warn "Could not install PasarGuard backup cleanup cron."
+  fi
+  rm -f "$tmp_cron"
+}
+
 pasarguard_get_token() {
   local pg_port="$1" pg_scheme="$2" user="$3" pass="$4"
   curl -s -X POST "${pg_scheme}://127.0.0.1:${pg_port}/api/admin/token" \
@@ -750,6 +788,7 @@ install_flow_pasarguard() {
   [ -n "$mysql_db" ] && env_lines+=("Environment=\"MYSQL_DB=${mysql_db}\"")
 
   write_env_override "${env_lines[@]}"
+  ensure_pasarguard_backup_cleanup
 }
 
 install_flow_xui() {
