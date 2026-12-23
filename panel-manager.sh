@@ -3,13 +3,11 @@
 # Sub-Aggregator Panel Manager
 # A menu-driven installer/manager that automates every manual step and
 # gotcha discovered while deploying this project (Apache/Nginx conflicts,
-# CGO builds, PasarGuard auto-config, security hardening, etc).
+# Docker Nginx + Apache 8080 dual-layer architecture, CGO builds,
+# PasarGuard auto-config, security hardening, etc).
 #
 # Usage:
 #   sudo bash panel-manager.sh
-#
-# Everything is in English on purpose: many terminals mangle Persian/RTL
-# text, and this script is meant to be read carefully step by step.
 # ============================================================================
 
 set -uo pipefail
@@ -24,11 +22,14 @@ SERVICE_NAME="sub_aggregator_go"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 OVERRIDE_DIR="/etc/systemd/system/${SERVICE_NAME}.service.d"
 OVERRIDE_FILE="${OVERRIDE_DIR}/override.conf"
+REAL_IP_DROPIN="${OVERRIDE_DIR}/10-ip-source.conf"
 SOCKET_PATH="/run/sub_aggregator/aggregator.sock"
 STATE_FILE="${INSTALL_DIR}/panel-manager.state"
 GH_REPO_DEFAULT="${SUB_AGG_GH_REPO:-MrVups/Agora}"
+DOMAIN_MANAGER_BIN="/usr/local/sbin/agora-domain"
+LAST_DOMAIN_FILE="/run/agora-last-domain"
 
-# Colors (fall back gracefully if the terminal doesn't support them)
+# Colors
 if [ -t 1 ]; then
   C_RESET="\033[0m"; C_BOLD="\033[1m"; C_GREEN="\033[32m"; C_YELLOW="\033[33m"; C_RED="\033[31m"; C_CYAN="\033[36m"
 else
@@ -48,9 +49,6 @@ require_root() {
   fi
 }
 
-# Always read interactive prompts from the real terminal, even if this
-# script itself was invoked through a pipe (curl | bash). This avoids the
-# repeated "nano saved an empty file" problem from manual sessions.
 ask() {
   local prompt="$1" default="${2:-}" varname="$3"
   local answer=""
@@ -78,8 +76,6 @@ confirm() {
 }
 
 save_state() {
-  # Persist a key so future menu runs remember prior choices (domain, ports,
-  # panel type, etc) instead of asking again every time.
   mkdir -p "$INSTALL_DIR"
   touch "$STATE_FILE"
   local key="$1" value="$2"
@@ -99,16 +95,8 @@ load_state() {
   fi
 }
 
-# If this server was already configured manually (as most of the earlier
-# testing in this project was), the state file starts out empty even though
-# the real systemd/Apache config already has everything we need. Read the
-# real config once and backfill the state file so the menu header and every
-# other action work correctly without forcing a redundant "Full install".
 sync_state_from_existing_install() {
   if [ -z "$(load_state panel_type)" ]; then
-    # Ask systemd for the actual merged environment (main unit file +
-    # override), instead of grepping either file individually — PANEL_TYPE
-    # may live in either one depending on when it was set up.
     local merged_env
     merged_env=$(systemctl show "$SERVICE_NAME" -p Environment --value 2>/dev/null)
     if [ -n "$merged_env" ]; then
@@ -138,7 +126,72 @@ pause() {
 }
 
 # ---------------------------------------------------------------------------
-# Detection helpers (issues #1, #2, #4, #5, #7, #13, #14, #17 from the log)
+# Architecture detection & agora-domain integration
+# ---------------------------------------------------------------------------
+
+detect_proxy_mode() {
+  # Returns:
+  #   "docker_nginx"  -> Dual-layer: faoxima-nginx-1 (80/443) + Apache (8080)
+  #   "apache_direct" -> Single-layer: Apache directly on 80/443
+  #   "conflict"      -> Unrecognized process holding 80/443
+  local has_docker_nginx=0
+  if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "faoxima-nginx-1"; then
+    has_docker_nginx=1
+  elif [ -d "/opt/faoxima/nginx/conf.d" ]; then
+    has_docker_nginx=1
+  fi
+
+  if [ "$has_docker_nginx" -eq 1 ]; then
+    echo "docker_nginx"
+    return 0
+  fi
+
+  # Check if something other than apache2 is holding port 80 or 443
+  local port_holders
+  port_holders=$(ss -ltnp 2>/dev/null | grep -E ':(80|443)\b' | grep -v 'apache2' || true)
+  if [ -n "$port_holders" ]; then
+    echo "conflict"
+    return 0
+  fi
+
+  echo "apache_direct"
+}
+
+ensure_domain_manager() {
+  if [ -x "$DOMAIN_MANAGER_BIN" ]; then
+    return 0
+  fi
+  local gh_repo
+  gh_repo=$(load_state "gh_repo" "$GH_REPO_DEFAULT")
+  info "Installing agora-domain helper from GitHub (${gh_repo})..."
+  if curl -fSL -o "${DOMAIN_MANAGER_BIN}.tmp" \
+    "https://raw.githubusercontent.com/${gh_repo}/main/domain-manager.sh"; then
+    sed -i 's/\r$//' "${DOMAIN_MANAGER_BIN}.tmp"
+    chmod +x "${DOMAIN_MANAGER_BIN}.tmp"
+    mv -f "${DOMAIN_MANAGER_BIN}.tmp" "$DOMAIN_MANAGER_BIN"
+    ok "Installed $DOMAIN_MANAGER_BIN"
+    return 0
+  else
+    rm -f "${DOMAIN_MANAGER_BIN}.tmp"
+    err "Could not download domain-manager.sh from GitHub."
+    return 1
+  fi
+}
+
+ensure_real_ip_dropin() {
+  mkdir -p "$OVERRIDE_DIR"
+  if [ ! -f "$REAL_IP_DROPIN" ] || ! grep -q 'SUB_AGG_IP_SOURCE=real_ip' "$REAL_IP_DROPIN" 2>/dev/null; then
+    cat > "$REAL_IP_DROPIN" << 'EOF'
+[Service]
+Environment="SUB_AGG_IP_SOURCE=real_ip"
+EOF
+    systemctl daemon-reload
+    ok "Enabled SUB_AGG_IP_SOURCE=real_ip in $REAL_IP_DROPIN"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Detection helpers
 # ---------------------------------------------------------------------------
 
 detect_ram_mb() {
@@ -151,11 +204,7 @@ check_ram_and_offer_swap() {
   info "Detected RAM: ${ram_mb} MB"
   if [ "$ram_mb" -lt 900 ]; then
     warn "This server has less than 900MB RAM."
-    warn "Compiling this project locally with CGO can take 1-4 HOURS on such"
-    warn "a small server and may look 'stuck' (it isn't — it's swapping)."
-    warn "STRONGLY RECOMMENDED: use the prebuilt-binary install method"
-    warn "(menu option 1 -> 'Prebuilt binary from GitHub Releases') instead"
-    warn "of building from source on this machine."
+    warn "STRONGLY RECOMMENDED: use the prebuilt-binary install method."
     if ! swapon --show | grep -q .; then
       if confirm "No swap detected. Add a 1GB swap file now (safer for any local build)?"; then
         fallocate -l 1G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
@@ -196,15 +245,11 @@ install_go_toolchain() {
 }
 
 check_build_essential() {
-  # Issue #4: CGO_ENABLED=0 silently breaks SQLite at RUNTIME, not build time.
-  # A C compiler is mandatory for a local build.
   if command -v gcc >/dev/null 2>&1; then
     ok "gcc found: $(gcc --version | head -1)"
     return 0
   fi
   warn "No C compiler found. This project needs CGO (for SQLite) to work correctly."
-  warn "Without it, the binary WILL start but silently fail on every database"
-  warn "operation with: \"CGO_ENABLED=0, go-sqlite3 requires cgo... This is a stub\""
   if confirm "Install build-essential (gcc) now?"; then
     apt-get update -y && apt-get install -y build-essential
     ok "build-essential installed."
@@ -215,66 +260,64 @@ check_build_essential() {
 }
 
 detect_web_server_conflicts() {
-  # Issue #1: an orphaned Nginx install can steal port 443 from Apache
-  # (or vice versa), causing confusing 502/503 errors that have nothing
-  # to do with this project's own code.
-  step "Checking for web server port conflicts"
-  local apache_active nginx_active
-  apache_active=$(systemctl is-active apache2 2>/dev/null || echo "inactive")
-  nginx_active=$(systemctl is-active nginx 2>/dev/null || echo "inactive")
+  step "Checking web server architecture & port conflicts"
+  local mode
+  mode=$(detect_proxy_mode)
 
-  info "Apache: $apache_active | Nginx: $nginx_active"
-
-  if [ "$apache_active" = "active" ] && [ "$nginx_active" = "active" ]; then
-    warn "BOTH Apache and Nginx are running. Only one can bind to port 443."
-    warn "This exact situation caused hours of debugging in earlier deployments"
-    warn "of this project (orphaned Nginx grabbing port 443 from Apache)."
-    if confirm "Disable and stop Nginx now? (Apache will be used for this panel)"; then
-      systemctl stop nginx
-      systemctl disable nginx
-      ok "Nginx stopped and disabled."
+  if [ "$mode" = "docker_nginx" ]; then
+    ok "Detected dual-layer architecture: Docker Nginx (80/443) + Apache Backend (8080)."
+    if systemctl is-active --quiet apache2; then
+      ok "Apache2 backend is active."
     else
-      warn "Leaving both running. You are responsible for making sure they don't"
-      warn "fight over the same port — this script will proceed assuming Apache."
+      warn "Apache2 is not active. Make sure it is configured on 127.0.0.1:8080 & 172.17.0.1:8080."
     fi
-  elif [ "$nginx_active" = "active" ] && [ "$apache_active" != "active" ]; then
-    err "Only Nginx is active. This script currently automates Apache vhost"
-    err "generation only. Please install/enable Apache, or ask for Nginx"
-    err "support to be added, before continuing."
+    a2enmod proxy proxy_http headers ssl rewrite >/dev/null 2>&1 || true
+    return 0
+  fi
+
+  if [ "$mode" = "conflict" ]; then
+    local apache_active nginx_active
+    apache_active=$(systemctl is-active apache2 2>/dev/null || echo "inactive")
+    nginx_active=$(systemctl is-active nginx 2>/dev/null || echo "inactive")
+    if [ "$apache_active" = "active" ] && [ "$nginx_active" = "active" ]; then
+      warn "BOTH host Apache and host Nginx are running. Only one can bind to port 443."
+      if confirm "Disable and stop host Nginx now? (Apache will be used for this panel)"; then
+        systemctl stop nginx
+        systemctl disable nginx
+        ok "Host Nginx stopped and disabled."
+        a2enmod proxy proxy_http ssl >/dev/null 2>&1 || true
+        return 0
+      fi
+    fi
+    err "Port 80/443 is currently occupied by another process (not Apache and not faoxima-nginx-1):"
+    ss -ltnp 2>/dev/null | grep -E ':(80|443)\b' >&2 || true
+    err "Resolve this port conflict before continuing."
     return 1
-  elif [ "$apache_active" != "active" ]; then
+  fi
+
+  # apache_direct mode
+  if ! systemctl is-active --quiet apache2; then
     warn "Apache is not active. Attempting to start/enable it."
     systemctl enable --now apache2 2>/dev/null || {
       err "Could not start Apache. Install it first: apt-get install -y apache2"
       return 1
     }
   fi
-
   a2enmod proxy proxy_http ssl >/dev/null 2>&1 || true
+  ok "Detected single-layer Apache architecture (80/443)."
   return 0
 }
 
 detect_public_ip() {
-  # Issue #7: testing against the wrong IP (or an IPv6-only default) caused
-  # repeated false alarms. Always report BOTH and let the admin verify DNS.
   local ipv4 ipv6
   ipv4=$(curl -4 -s --max-time 5 ifconfig.me 2>/dev/null || echo "")
   ipv6=$(curl -6 -s --max-time 5 ifconfig.me 2>/dev/null || echo "")
   info "Detected public IPv4: ${ipv4:-none}"
   info "Detected public IPv6: ${ipv6:-none}"
-  if [ -z "$ipv4" ]; then
-    warn "No IPv4 detected on this server. If any of your VPN inbounds serve"
-    warn "real client traffic directly from this machine (not just the panel),"
-    warn "IPv4-only clients will NOT be able to reach it. The panel/console"
-    warn "itself is fine over IPv6 behind Cloudflare, but real VPN traffic is not."
-  fi
   echo "$ipv4"
 }
 
 detect_panel_type() {
-  # Issue #13/#14: PasarGuard is Docker-based with no fixed install path;
-  # x-ui always lives at /etc/x-ui/x-ui.db. Prefer a definitive file check,
-  # fall back to a Docker container name probe, then ask.
   step "Detecting panel type (x-ui vs PasarGuard)"
   if [ -f /etc/x-ui/x-ui.db ]; then
     ok "Found /etc/x-ui/x-ui.db -> panel type: xui"
@@ -295,8 +338,6 @@ detect_panel_type() {
 }
 
 find_pasarguard_env() {
-  # PasarGuard has no single guaranteed install path. Search common
-  # locations, falling back to a full filesystem search as a last resort.
   local candidates=(/opt/pasarguard/.env /var/lib/pasarguard/.env)
   for c in "${candidates[@]}"; do
     if [ -f "$c" ]; then echo "$c"; return; fi
@@ -305,8 +346,6 @@ find_pasarguard_env() {
 }
 
 parse_pasarguard_env() {
-  # Reads UVICORN_PORT, subscription path, and whether PasarGuard terminates
-  # its own TLS, straight from the real .env file instead of guessing.
   local env_file="$1"
   local port path scheme
   port=$(grep -E "^UVICORN_PORT" "$env_file" 2>/dev/null | head -1 | sed -E 's/.*=\s*"?([0-9]+)"?.*/\1/')
@@ -320,8 +359,6 @@ parse_pasarguard_env() {
 }
 
 find_faoxima_config() {
-  # Issue #17: MySQL credentials are buried inside the bot's own config.php.
-  # Auto-discover instead of asking the admin to grep it manually.
   find /var/www -maxdepth 4 -iname "config.php" 2>/dev/null \
     | xargs grep -l "usernamedb\|passworddb" 2>/dev/null | head -1
 }
@@ -336,7 +373,7 @@ parse_faoxima_config() {
 }
 
 # ---------------------------------------------------------------------------
-# Binary install (two methods, mirroring issue #4/#5)
+# Binary install (atomic .new swap to prevent curl: (23) on running binary)
 # ---------------------------------------------------------------------------
 
 install_binary_prebuilt() {
@@ -364,29 +401,37 @@ install_binary_prebuilt() {
 
   if [ -z "$url" ]; then
     err "Could not find a release asset for ${asset} in ${gh_repo}."
-    err "Make sure a release (tag vX.Y.Z) has been published and GitHub"
-    err "Actions finished building it."
     return 1
   fi
 
   mkdir -p "$INSTALL_DIR"
-  info "Downloading: $url"
-  curl -fsSL "$url" -o "$BIN_PATH"
-  chmod +x "$BIN_PATH"
-
-  # Smoke-test before trusting this binary: a CGO/SQLite binary built on a
-  # different glibc version can download fine and still fail to even start.
-  # Catch that here instead of during a confusing later systemd failure.
-  if ! "$BIN_PATH" version >/dev/null 2>&1; then
-    err "The downloaded binary failed to run on this system."
-    err "This usually means a glibc version mismatch between the GitHub"
-    err "Actions build runner and this server. Try building from source"
-    err "instead (menu option 1 -> method 2), or check that the release"
-    err "workflow builds on a distro version compatible with this server."
-    rm -f "$BIN_PATH"
+  local tmp_bin="${BIN_PATH}.new"
+  info "Downloading to temporary file: $url"
+  if ! curl -fSL "$url" -o "$tmp_bin"; then
+    rm -f "$tmp_bin"
+    err "Download failed."
     return 1
   fi
-  ok "Binary installed and verified runnable at $BIN_PATH"
+  chmod +x "$tmp_bin"
+
+  if ! "$tmp_bin" version >/dev/null 2>&1; then
+    err "The downloaded binary failed to run on this system (possible glibc mismatch)."
+    rm -f "$tmp_bin"
+    return 1
+  fi
+
+  local was_active=0
+  if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+    was_active=1
+    systemctl stop "$SERVICE_NAME"
+  fi
+
+  mv -f "$tmp_bin" "$BIN_PATH"
+
+  if [ "$was_active" -eq 1 ]; then
+    systemctl start "$SERVICE_NAME"
+  fi
+  ok "Binary installed and verified runnable at $BIN_PATH ($("$BIN_PATH" version 2>/dev/null || true))"
 }
 
 install_binary_from_source() {
@@ -407,8 +452,6 @@ install_binary_from_source() {
   mkdir -p "$BUILD_DIR"
   if [ ! -f "$BUILD_DIR/main.go" ]; then
     err "main.go not found in $BUILD_DIR."
-    err "Copy main.go, go.mod, and go.sum into $BUILD_DIR first (e.g. via scp),"
-    err "then re-run this option."
     return 1
   fi
 
@@ -416,28 +459,35 @@ install_binary_from_source() {
   cd "$BUILD_DIR" || return 1
   info "Downloading Go module dependencies..."
   go mod download
-  info "Building with CGO_ENABLED=1 (this is mandatory, see issue #4 in project notes)..."
-  info "On a low-RAM server this can take a long time. Do not interrupt it."
-  CGO_ENABLED=1 go build -o sub_aggregator_go_bin main.go || {
+  info "Building multi-file package with CGO_ENABLED=1..."
+  CGO_ENABLED=1 go build -o sub_aggregator_go_bin.new . || {
     err "Build failed. See the error above."
     return 1
   }
 
   local filetype
-  filetype=$(file sub_aggregator_go_bin)
+  filetype=$(file sub_aggregator_go_bin.new)
   if ! echo "$filetype" | grep -q "dynamically linked"; then
-    err "Build succeeded but the binary is NOT dynamically linked."
-    err "This usually means CGO was still disabled. SQLite will not work."
+    err "Build succeeded but the binary is NOT dynamically linked (CGO disabled)."
+    rm -f sub_aggregator_go_bin.new
     return 1
   fi
 
   mkdir -p "$INSTALL_DIR"
-  cp sub_aggregator_go_bin "$BIN_PATH"
+  local was_active=0
+  if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+    was_active=1
+    systemctl stop "$SERVICE_NAME"
+  fi
+  mv -f sub_aggregator_go_bin.new "$BIN_PATH"
+  if [ "$was_active" -eq 1 ]; then
+    systemctl start "$SERVICE_NAME"
+  fi
   ok "Binary built and installed at $BIN_PATH"
 }
 
 # ---------------------------------------------------------------------------
-# Systemd service generation (never via nano — issue #6)
+# Systemd service generation
 # ---------------------------------------------------------------------------
 
 write_systemd_unit() {
@@ -465,9 +515,6 @@ EOF
 }
 
 write_env_override() {
-  # All environment variables live in one override file, generated
-  # non-interactively via heredoc. This is the ONLY way config is ever
-  # written — never through an interactive editor (issue #6).
   mkdir -p "$OVERRIDE_DIR"
   cat > "$OVERRIDE_FILE" << EOF
 [Service]
@@ -484,11 +531,11 @@ restart_service() {
 }
 
 # ---------------------------------------------------------------------------
-# Apache vhost generation
+# Apache vhost generation (Single-layer servers only)
 # ---------------------------------------------------------------------------
 
 setup_domain_and_cert() {
-  step "Domain and SSL certificate"
+  step "Domain and SSL certificate (Single-layer Apache)"
   local domain
   domain=$(load_state "domain" "")
   ask "Domain for this aggregator panel (e.g. sub.example.com)" "$domain" domain
@@ -497,8 +544,7 @@ setup_domain_and_cert() {
   local public_ip
   public_ip=$(detect_public_ip)
   warn "Make sure a DNS A record for '$domain' points to: ${public_ip:-<check manually>}"
-  warn "If you use Cloudflare, keep the DNS record 'DNS only' (grey cloud) to"
-  warn "avoid the SSL handshake issues seen earlier with Proxied mode."
+  warn "If you use Cloudflare, keep the DNS record 'DNS only' (grey cloud)."
   if ! confirm "Has the DNS record been created and had time to propagate?"; then
     warn "Set up DNS first, then re-run this step."
     return 1
@@ -525,9 +571,6 @@ write_apache_vhost() {
   local domain="$1"
   step "Writing Apache vhost for $domain"
 
-  # Remove any older/conflicting vhost file for the same domain first —
-  # issue #2 (stale duplicate vhost pointing at a wrong backend) came from
-  # never cleaning up before writing a new one.
   local old_confs
   old_confs=$(grep -rl "ServerName ${domain}" /etc/apache2/sites-enabled/ 2>/dev/null || true)
   if [ -n "$old_confs" ]; then
@@ -562,11 +605,6 @@ EOF
     return 1
   fi
 
-  # Cosmetic fix for issue #20 (AH00558 ServerName warning noise).
-  # Defense-in-depth: only ever write this if $domain is a single clean
-  # hostname token — never trust it blindly, in case a future bug produces
-  # a multi-line or malformed value here (this exact class of bug broke
-  # Apache entirely during testing, so we guard against it explicitly now).
   if [[ "$domain" =~ ^[a-zA-Z0-9.-]+$ ]]; then
     if ! grep -rq "^ServerName" /etc/apache2/apache2.conf /etc/apache2/conf-enabled/*.conf 2>/dev/null; then
       echo "ServerName ${domain}" > /etc/apache2/conf-available/global-servername.conf
@@ -574,21 +612,16 @@ EOF
       if apache2ctl configtest 2>&1 | grep -q "Syntax OK"; then
         systemctl reload apache2
       else
-        err "Global ServerName fix produced an invalid config — reverting it."
         a2disconf global-servername >/dev/null 2>&1
         rm -f /etc/apache2/conf-available/global-servername.conf
         systemctl reload apache2
       fi
     fi
-  else
-    warn "Skipped the cosmetic global ServerName fix: '\$domain' did not look"
-    warn "like a clean single hostname (got: '${domain:0:40}...'). This is a"
-    warn "safety check, not an error — everything else still worked."
   fi
 }
 
 # ---------------------------------------------------------------------------
-# PasarGuard-specific automation (issues #13, #14, #15, #16, #19)
+# PasarGuard-specific automation
 # ---------------------------------------------------------------------------
 
 pasarguard_get_token() {
@@ -599,8 +632,6 @@ pasarguard_get_token() {
 }
 
 configure_pasarguard_url_prefix() {
-  # Issue #19: this single empty setting silently causes every link issued
-  # by the bot/panel to bypass the aggregator entirely. Automate it.
   step "Configuring PasarGuard subscription.url_prefix"
   local domain pg_port pg_scheme
   domain=$(load_state "domain" "")
@@ -612,11 +643,8 @@ configure_pasarguard_url_prefix() {
     return 1
   fi
 
-  warn "PasarGuard's CLI has no 'admin create' command (confirmed via --help)."
-  warn "You must already have an admin account created from the PasarGuard"
-  warn "dashboard's setup flow, or via: docker exec <container> pasarguard-cli generate-temp-key"
   local pg_user pg_pass
-  ask "PasarGuard admin username" "" pg_user
+  ask "PasarGuard admin username" "$(load_state pg_admin_user)" pg_user
   ask_secret "PasarGuard admin password" "" pg_pass
 
   local token
@@ -627,9 +655,8 @@ configure_pasarguard_url_prefix() {
   fi
   ok "Logged in to PasarGuard API."
 
-  local current_settings
+  local current_settings new_settings
   current_settings=$(curl -s "${pg_scheme}://127.0.0.1:${pg_port}/api/settings" -H "Authorization: Bearer $token")
-  local new_settings
   new_settings=$(CURRENT_SETTINGS="$current_settings" NEW_URL_PREFIX="https://${domain}" python3 << 'PYEOF' 2>/dev/null
 import json, os
 data = json.loads(os.environ["CURRENT_SETTINGS"])
@@ -651,11 +678,9 @@ PYEOF
 
   if [ "$put_result" = "200" ] || [ "$put_result" = "204" ]; then
     ok "PasarGuard subscription.url_prefix set to https://${domain}"
-    ok "Every link the bot/panel issues from now on will route through your aggregator."
   else
-    err "API update returned HTTP $put_result — it may not support PUT on this endpoint."
-    warn "Please set it manually instead: PasarGuard Dashboard -> Settings -> Subscription"
-    warn "-> URL Prefix = https://${domain}"
+    err "API update returned HTTP $put_result."
+    warn "Please set it manually: PasarGuard Dashboard -> Settings -> Subscription -> URL Prefix = https://${domain}"
   fi
 
   save_state "pg_admin_user" "$pg_user"
@@ -683,8 +708,6 @@ install_flow_pasarguard() {
 
   local pg_admin_user="" pg_admin_pass=""
   if confirm "Set PasarGuard admin credentials now (needed for the group dropdown feature, optional)?"; then
-    warn "Reminder: PasarGuard CLI cannot create an admin (no 'admin create' command)."
-    warn "Use an account already created via the dashboard setup flow."
     ask "PasarGuard admin username" "" pg_admin_user
     ask_secret "PasarGuard admin password" "" pg_admin_pass
   fi
@@ -730,8 +753,7 @@ install_flow_pasarguard() {
 }
 
 install_flow_xui() {
-  warn "x-ui mode auto-detects its own subscription path/port/domain at RUNTIME"
-  warn "by reading x-ui.db directly — no manual config needed for that part."
+  warn "x-ui mode auto-detects its own subscription path/port/domain at RUNTIME."
   local bot_format
   ask "Bot inbound-format for MySQL sync: 'plain' (Faoxima) or 'json_array' (legacy Mirza bot)" "json_array" bot_format
   save_state "bot_format" "$bot_format"
@@ -752,10 +774,6 @@ install_flow_xui() {
   [ -n "$mysql_db" ] && env_lines+=("Environment=\"MYSQL_DB=${mysql_db}\"")
 
   write_env_override "${env_lines[@]}"
-
-  warn "Reminder: x-ui's own subscription Listen IP should be restricted to"
-  warn "127.0.0.1 in the x-ui panel (Settings -> Subscribe Settings), so it is"
-  warn "never reachable directly from the internet — only through this aggregator."
 }
 
 # ---------------------------------------------------------------------------
@@ -766,6 +784,9 @@ action_full_install() {
   step "Full install"
   check_ram_and_offer_swap
   detect_web_server_conflicts || { pause; return; }
+
+  local proxy_mode
+  proxy_mode=$(detect_proxy_mode)
 
   echo "Binary install method:"
   echo "  1) Prebuilt binary from GitHub Releases (fast, recommended, no compiler needed)"
@@ -791,33 +812,78 @@ action_full_install() {
   fi
 
   write_systemd_unit
+  if [ "$proxy_mode" = "docker_nginx" ]; then
+    ensure_real_ip_dropin
+  fi
   systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
   restart_service
 
-  local domain
-  domain=$(setup_domain_and_cert) || { pause; return; }
-  write_apache_vhost "$domain" || { pause; return; }
+  local domain=""
+  if [ "$proxy_mode" = "docker_nginx" ]; then
+    step "Handing off domain & SSL setup to agora-domain (Dual-layer mode)"
+    ensure_domain_manager || { pause; return; }
+    rm -f "$LAST_DOMAIN_FILE"
+    if "$DOMAIN_MANAGER_BIN" --add-sub; then
+      if [ -f "$LAST_DOMAIN_FILE" ]; then
+        domain=$(cat "$LAST_DOMAIN_FILE")
+        save_state "domain" "$domain"
+      fi
+    else
+      warn "Domain setup was skipped or cancelled in agora-domain."
+      warn "You can run 'agora-domain' anytime later to add your domain."
+      pause
+      return
+    fi
+  else
+    domain=$(setup_domain_and_cert) || { pause; return; }
+    write_apache_vhost "$domain" || { pause; return; }
+  fi
 
-  if [ "$panel_type" = "pasarguard" ]; then
-    if confirm "Auto-configure PasarGuard's url_prefix to route through this domain now?"; then
+  if [ "$panel_type" = "pasarguard" ] && [ -n "$domain" ]; then
+    if confirm "Auto-configure PasarGuard's url_prefix to https://${domain} now?"; then
       configure_pasarguard_url_prefix
     else
-      warn "Remember to set it manually later (menu option 3), or links issued"
-      warn "by the bot/panel will bypass this aggregator entirely."
+      warn "Remember to set it manually later, or links issued by the panel will bypass Agora."
     fi
   fi
 
   ok "Install complete."
-  echo ""
-  echo "Next steps:"
-  echo "  - Open https://${domain}/aggr-console"
-  echo "  - Log in with admin/admin and change the password immediately:"
-  echo "      ${BIN_PATH} reset-admin-password admin <your-new-password>"
-  echo "  - Add your mother subscription links from the console."
+  if [ -n "$domain" ]; then
+    echo ""
+    echo "Next steps:"
+    echo "  - Open https://${domain}/aggr-console"
+    echo "  - Log in with admin/admin and change the password immediately."
+  fi
   pause
 }
 
 action_change_domain() {
+  local proxy_mode
+  proxy_mode=$(detect_proxy_mode)
+
+  if [ "$proxy_mode" = "docker_nginx" ]; then
+    step "Dual-layer architecture detected -> launching agora-domain"
+    info "To keep old domains active in parallel and avoid Docker Nginx conflicts,"
+    info "all domain additions/removals on this server are handled by agora-domain."
+    ensure_domain_manager || { pause; return; }
+    rm -f "$LAST_DOMAIN_FILE"
+    "$DOMAIN_MANAGER_BIN"
+    if [ -f "$LAST_DOMAIN_FILE" ]; then
+      local new_dom
+      new_dom=$(cat "$LAST_DOMAIN_FILE")
+      if [ -n "$new_dom" ]; then
+        save_state "domain" "$new_dom"
+        local panel_type
+        panel_type=$(load_state "panel_type" "xui")
+        if [ "$panel_type" = "pasarguard" ] && confirm "Update PasarGuard's url_prefix to https://${new_dom} too?"; then
+          configure_pasarguard_url_prefix
+        fi
+      fi
+    fi
+    pause
+    return
+  fi
+
   local domain
   domain=$(setup_domain_and_cert) || { pause; return; }
   write_apache_vhost "$domain"
@@ -861,7 +927,6 @@ action_change_mysql() {
 
 action_update_binary() {
   install_binary_prebuilt || { pause; return; }
-  restart_service
   pause
 }
 
@@ -895,9 +960,7 @@ action_reset_admin_password() {
 }
 
 action_uninstall() {
-  warn "This will stop the service, remove the systemd unit, and remove the"
-  warn "binary. Your database (${INSTALL_DIR}/aggregator.db) will be kept"
-  warn "unless you confirm deleting it separately."
+  warn "This will stop the service, remove the systemd unit, and remove the binary."
   if ! confirm "Proceed with uninstall?"; then
     return
   fi
@@ -913,31 +976,17 @@ action_uninstall() {
     rm -rf "$INSTALL_DIR"
     ok "Database and project directory deleted."
   fi
-  local domain
-  domain=$(load_state "domain" "")
-  if [ -n "$domain" ] && confirm "Also remove the Apache vhost for ${domain}?"; then
-    a2dissite "sub-aggregator-${domain}" >/dev/null 2>&1
-    rm -f "/etc/apache2/sites-available/sub-aggregator-${domain}.conf"
-    systemctl reload apache2
-    ok "Apache vhost removed."
-  fi
   pause
-  # Exit completely so the menu does not loop back after uninstall
   exit 0
 }
 
 # ---------------------------------------------------------------------------
-# Security submenu (issue #21 + extras)
+# Security submenu
 # ---------------------------------------------------------------------------
 
 security_install_fail2ban() {
-  step "Installing fail2ban (brute-force protection without IP-lockout risk)"
-  warn "Unlike an IP allowlist, fail2ban only blocks an IP TEMPORARILY after"
-  warn "repeated failed logins. If you (the admin) type the right password,"
-  warn "you are never locked out — this is why it's preferred over a"
-  warn "permanent IP allowlist for this kind of panel."
+  step "Installing fail2ban"
   apt-get update -y && apt-get install -y fail2ban
-
   cat > /etc/fail2ban/jail.d/sub-aggregator.conf << 'EOF'
 [apache-auth]
 enabled = true
@@ -948,27 +997,14 @@ findtime = 600
 bantime = 3600
 EOF
   systemctl restart fail2ban
-  ok "fail2ban installed and watching Apache authentication failures"
-  ok "(this covers the /aggr-console Basic Auth, and PasarGuard's dashboard"
-  ok "if it's also proxied through this same Apache instance)."
+  ok "fail2ban installed and active."
   pause
 }
 
 security_basic_auth() {
   step "Adding an extra HTTP Basic Auth layer"
-  warn "This adds a SECOND password layer in front of a location on a"
-  warn "specific Apache vhost — for example PasarGuard's own /dashboard/,"
-  warn "which normally lives on PasarGuard's OWN domain, not this aggregator's"
-  warn "domain. Getting the domain right here matters — the wrong domain"
-  warn "means the password protects nothing real."
-
   local target_domain default_domain
   default_domain=$(load_state "pg_dashboard_domain" "")
-  if [ -z "$default_domain" ]; then
-    warn "PasarGuard's dashboard domain has not been recorded yet."
-    warn "This is normally DIFFERENT from this aggregator's own domain"
-    warn "(which is: $(load_state domain '(unknown)'))."
-  fi
   ask "Which DOMAIN's vhost should be protected? (e.g. PasarGuard's dashboard domain)" "$default_domain" target_domain
   if [ -z "$target_domain" ]; then
     err "No domain given, aborting."
@@ -980,10 +1016,7 @@ security_basic_auth() {
   local conf_file
   conf_file=$(grep -rl "ServerName[[:space:]]\+${target_domain}\b" /etc/apache2/sites-available/*.conf 2>/dev/null | head -1)
   if [ -z "$conf_file" ]; then
-    err "Could not find an Apache vhost file with ServerName ${target_domain}"
-    err "in /etc/apache2/sites-available/. Nothing was changed."
-    warn "List available vhosts and their domains with:"
-    warn "  grep -H ServerName /etc/apache2/sites-available/*.conf"
+    err "Could not find an Apache vhost file with ServerName ${target_domain}."
     pause
     return
   fi
@@ -1001,8 +1034,7 @@ security_basic_auth() {
   }
 
   if grep -q "AuthType Basic" "$conf_file"; then
-    warn "This vhost already has a Basic Auth block. Not adding a second one."
-    warn "Edit $conf_file manually if you need to change it."
+    warn "This vhost already has a Basic Auth block."
     pause
     return
   fi
@@ -1028,11 +1060,9 @@ PYEOF
 
   if apache2ctl configtest 2>&1 | grep -q "Syntax OK"; then
     systemctl reload apache2
-    ok "Basic Auth added for ${target_path} on ${target_domain} (backup saved as ${conf_file}.bak-*)"
-    ok "Test it now: curl -k -o /dev/null -w '%{http_code}\\n' https://${target_domain}${target_path}"
-    ok "(should return 401 until you provide the new username/password)"
+    ok "Basic Auth added for ${target_path} on ${target_domain}."
   else
-    err "The edited config failed apache2ctl configtest — reverting from backup."
+    err "Config test failed — reverting from backup."
     cp "${conf_file}.bak-"* "$conf_file" 2>/dev/null
     systemctl reload apache2
   fi
@@ -1041,9 +1071,6 @@ PYEOF
 
 security_enable_pg_login_notifications() {
   step "Enabling PasarGuard login notifications"
-  warn "This lets you get notified on every admin login (even successful ones)"
-  warn "so you notice unfamiliar IPs WITHOUT ever risking locking yourself out"
-  warn "(unlike an IP allowlist)."
   local pg_port pg_scheme pg_user pg_pass
   pg_port=$(load_state "pg_port" "8000")
   pg_scheme=$(load_state "pg_scheme" "http")
@@ -1071,8 +1098,6 @@ PYEOF
 
   if [ -z "$new_settings" ]; then
     err "Could not parse settings automatically."
-    warn "Enable manually: PasarGuard Dashboard -> Settings -> Notifications ->"
-    warn "Admin -> Login = on. Also make sure notify_telegram is configured."
     pause
     return
   fi
@@ -1083,36 +1108,25 @@ PYEOF
 
   if [ "$put_result" = "200" ] || [ "$put_result" = "204" ]; then
     ok "Login notifications enabled."
-    warn "Make sure Telegram notifications are also configured (token + chat id)"
-    warn "in PasarGuard's settings, or this toggle alone won't send anything."
   else
     err "API update returned HTTP $put_result."
-    warn "Enable manually: PasarGuard Dashboard -> Settings -> Notifications ->"
-    warn "Admin -> Login = on."
   fi
   pause
 }
 
 security_rotate_pg_password_reminder() {
   step "Rotate PasarGuard admin password"
-  warn "This script cannot change your PasarGuard admin password directly"
-  warn "(there is no safe API for an admin to change their own password"
-  warn "without a confirmed contract, and getting this wrong could lock you"
-  warn "out of PasarGuard itself, which is worse than not automating it)."
-  echo ""
   echo "Please change it manually: PasarGuard Dashboard -> Admins -> Edit -> Password"
-  echo "Do this now if the current password has ever been shown in a terminal,"
-  echo "log file, or chat history."
   pause
 }
 
 security_menu() {
   while true; do
     step "Security"
-    echo " 1) Install fail2ban (brute-force protection, no lockout risk)"
-    echo " 2) Add extra HTTP Basic Auth in front of a path (e.g. PasarGuard dashboard)"
+    echo " 1) Install fail2ban (brute-force protection)"
+    echo " 2) Add extra HTTP Basic Auth in front of a path"
     echo " 3) Enable PasarGuard login notifications"
-    echo " 4) Reminder: rotate PasarGuard admin password (manual, on purpose)"
+    echo " 4) Reminder: rotate PasarGuard admin password"
     echo " 0) Back"
     local choice
     ask "Choose an option" "0" choice
@@ -1132,17 +1146,19 @@ security_menu() {
 # ---------------------------------------------------------------------------
 
 main_menu() {
+  local mode_label
+  mode_label=$(detect_proxy_mode)
   while true; do
     echo ""
     echo "=================================================================="
     echo "  Sub-Aggregator Panel Manager"
-    echo "  Panel type: $(load_state panel_type '(not installed yet)')  |  Domain: $(load_state domain '(none)')"
+    echo "  Panel: $(load_state panel_type '(unset)') | Mode: ${mode_label} | Domain: $(load_state domain '(none)')"
     echo "=================================================================="
     echo " 1) Full install (first time)"
-    echo " 2) Change domain"
+    echo " 2) Manage / Change domain (auto-routes to agora-domain on Docker Nginx)"
     echo " 3) Change PasarGuard settings (port/path/admin/MySQL)"
     echo " 4) Change MySQL / bot-sync credentials"
-    echo " 5) Update binary from GitHub"
+    echo " 5) Update binary from GitHub (safe atomic swap)"
     echo " 6) Service status and logs"
     echo " 7) Reset console admin password"
     echo " 8) Security"

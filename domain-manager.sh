@@ -4,6 +4,7 @@ set -euo pipefail
 # ==============================================================================
 # دستیار هوشمند و چندمرحله‌ای مدیریت دامنه (Agora / PasarGuard / Faoxima)
 # فاز ۱: پیش‌بررسی کامل و گزارش (بدون تغییر) -> تأیید کاربر -> فاز ۲: اجرای امن
+# پشتیبانی از اجرای مستقیم از طریق panel-manager.sh با آرگومان: --add-sub
 # ==============================================================================
 
 NGINX_CONF_DIR="/opt/faoxima/nginx/conf.d"
@@ -11,6 +12,7 @@ FAOXIMA_DIR="/opt/faoxima"
 NGINX_CONTAINER="faoxima-nginx-1"
 APACHE_AVAIL="/etc/apache2/sites-available"
 AGG_SOCKET="/run/sub_aggregator/aggregator.sock"
+LAST_DOMAIN_FILE="/run/agora-last-domain"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -61,22 +63,30 @@ make_backup() {
 
 # ==============================================================================
 # عملیات ۱: افزودن دامنه‌ی جدید (دو فازی)
+# آرگومان اختیاری $1: "sub" برای اجرای مستقیم از طرف agora
 # ==============================================================================
 add_domain() {
-    echo ""
-    echo -e "${BOLD}نوع سرویس برای دامنه‌ی جدید را انتخاب کنید:${NC}"
-    echo "  1) تجمیع‌کننده لینک ساب (Agora / Sub-Aggregator)"
-    echo "  2) پنل مدیریت پاسارگارد (PasarGuard)"
-    echo "  3) ربات تلگرام فاکسیما (فقط بررسی DNS + صدور SSL + راهنمای سوییچ)"
-    read -rp "انتخاب شما [1-3]: " svc_choice
-
+    local preset_svc="${1:-}"
     local svc_type="" svc_label=""
-    case "$svc_choice" in
-        1) svc_type="sub";   svc_label="تجمیع‌کننده (Agora)" ;;
-        2) svc_type="panel"; svc_label="پنل پاسارگارد" ;;
-        3) svc_type="bot";   svc_label="ربات فاکسیما" ;;
-        *) err "انتخاب نامعتبر."; return 1 ;;
-    esac
+
+    if [[ "$preset_svc" == "sub" ]]; then
+        svc_type="sub"
+        svc_label="تجمیع‌کننده (Agora)"
+    else
+        echo ""
+        echo -e "${BOLD}نوع سرویس برای دامنه‌ی جدید را انتخاب کنید:${NC}"
+        echo "  1) تجمیع‌کننده لینک ساب (Agora / Sub-Aggregator)"
+        echo "  2) پنل مدیریت پاسارگارد (PasarGuard)"
+        echo "  3) ربات تلگرام فاکسیما (فقط بررسی DNS + صدور SSL + راهنمای سوییچ)"
+        read -rp "انتخاب شما [1-3]: " svc_choice
+
+        case "$svc_choice" in
+            1) svc_type="sub";   svc_label="تجمیع‌کننده (Agora)" ;;
+            2) svc_type="panel"; svc_label="پنل پاسارگارد" ;;
+            3) svc_type="bot";   svc_label="ربات فاکسیما" ;;
+            *) err "انتخاب نامعتبر."; return 1 ;;
+        esac
+    fi
 
     read -rp "نام دامنه‌ی جدید را وارد کنید (مثال: sub.newdomain.com): " domain
     domain=$(echo "$domain" | xargs)
@@ -92,7 +102,6 @@ add_domain() {
     local blockers=0
     local warnings=0
 
-    # ۱. فرمت دامنه
     if validate_domain "$domain"; then
         ok "فرمت دامنه معتبر است: $domain"
     else
@@ -100,7 +109,6 @@ add_domain() {
         blockers=$((blockers + 1))
     fi
 
-    # ۲. بررسی DNS (رکورد A و AAAA)
     local server_ip dns_a dns_aaaa
     server_ip=$(get_server_ip || true)
     dns_a=$(dig +short A "$domain" 2>/dev/null | tail -n 1 || true)
@@ -126,7 +134,6 @@ add_domain() {
         ok "رکورد AAAA مزاحم وجود ندارد."
     fi
 
-    # ۳. بررسی سلامت کانتینر Nginx و سرویس Apache
     if grep -qx "$NGINX_CONTAINER" < <(docker ps --format '{{.Names}}'); then
         ok "کانتینر Nginx ($NGINX_CONTAINER) فعال است."
     else
@@ -143,7 +150,6 @@ add_domain() {
         fi
     fi
 
-    # ۴. بررسی سلامت بک‌اند مقصد
     if [[ "$svc_type" == "sub" ]]; then
         if [[ -S "$AGG_SOCKET" ]]; then
             ok "سوکت تجمیع‌کننده موجود است: $AGG_SOCKET"
@@ -160,7 +166,6 @@ add_domain() {
         fi
     fi
 
-    # ۵. بررسی وضعیت گواهی SSL
     local need_ssl=1
     if [[ -f "/etc/letsencrypt/live/$domain/fullchain.pem" ]]; then
         ok "گواهی SSL برای $domain از قبل وجود دارد (نیازی به توقف Nginx نیست)."
@@ -169,7 +174,6 @@ add_domain() {
         info "گواهی SSL وجود ندارد → در فاز اجرا، Nginx حدود ۵ تا ۱۰ ثانیه برای Certbot متوقف و دوباره روشن می‌شود."
     fi
 
-    # ۶. بررسی تداخل فایل‌های موجود
     local nginx_file="$NGINX_CONF_DIR/${svc_type}-${domain}.conf"
     local apache_name="${svc_type}-${domain}.conf"
     local apache_file="$APACHE_AVAIL/$apache_name"
@@ -179,7 +183,6 @@ add_domain() {
         warnings=$((warnings + 1))
     fi
 
-    # نمایش خلاصه‌ی برنامه‌ی اجرا
     echo ""
     echo -e "${BOLD}--- برنامه‌ی تغییرات در صورت تأیید شما ---${NC}"
     echo "  • سرویس هدف: $svc_label ($domain)"
@@ -209,6 +212,9 @@ add_domain() {
     read -rp "آیا گزارش بالا را تأیید می‌کنید و فاز ۲ (اجرا) شروع شود؟ (yes/NO): " confirm
     if [[ "$confirm" != "yes" ]]; then
         info "عملیات با درخواست شما لغو شد؛ هیچ تغییری روی سرور اعمال نشد."
+        if [[ -n "$preset_svc" ]]; then
+            return 2
+        fi
         return 0
     fi
 
@@ -248,6 +254,7 @@ add_domain() {
         echo "  2. در /opt/faoxima/nginx/conf.d/00-main.conf نام دامنه و مسیر گواهی را به /etc/letsencrypt/live/$domain/ تغییر دهید."
         echo "  3. دستور ریلود را بزنید: docker exec $NGINX_CONTAINER nginx -t && docker exec $NGINX_CONTAINER nginx -s reload"
         echo "  4. Webhook تلگرام (و کال‌بک درگاه پرداخت در صورت وجود) را روی https://$domain تنظیم کنید."
+        printf '%s\n' "$domain" > "$LAST_DOMAIN_FILE"
         return 0
     fi
 
@@ -322,6 +329,8 @@ EOF
         warn "تأیید خودکار SSL انجام نشد؛ دستی در مرورگر چک کنید."
     fi
 
+    printf '%s\n' "$domain" > "$LAST_DOMAIN_FILE"
+
     echo ""
     echo -e "${GREEN}=== پایان موفق: دامنه‌ی $domain به صورت موازی فعال شد ===${NC}"
     echo -e "${YELLOW}اقدامات دستی بعدی:${NC}"
@@ -347,7 +356,6 @@ remove_domain() {
     domain=$(echo "$domain" | xargs)
     validate_domain "$domain" || { err "فرمت دامنه نامعتبر است."; return 1; }
 
-    # فاز ۱: شناسایی دقیق فایل‌هایی که حذف خواهند شد
     echo ""
     echo -e "${BOLD}=== فاز ۱: گزارش فایل‌های شناسایی‌شده برای حذف ===${NC}"
     local nginx_matches=() apache_matches=()
@@ -369,7 +377,6 @@ remove_domain() {
     read -rp "آیا حذف موارد بالا را تأیید می‌کنید؟ (yes/NO): " confirm
     [[ "$confirm" == "yes" ]] || { info "عملیات لغو شد؛ هیچ فایلی حذف نشد."; return 0; }
 
-    # فاز ۲: اجرا
     make_backup
     for f in "${nginx_matches[@]}"; do rm -f "$f" && ok "حذف شد: $f"; done
     for f in "${apache_matches[@]}"; do
@@ -397,6 +404,15 @@ list_domains() {
     echo -e "${CYAN}=== VirtualHostهای فعال در Apache (پورت 8080) ===${NC}"
     apache2ctl -S 2>/dev/null | grep -E "8080|namevhost|alias" || true
 }
+
+# ==============================================================================
+# اجرای مستقیم از طرف panel-manager.sh (بدون نمایش منو)
+# ==============================================================================
+if [[ "${1:-}" == "--add-sub" ]]; then
+    rm -f "$LAST_DOMAIN_FILE"
+    add_domain "sub"
+    exit $?
+fi
 
 while true; do
     echo ""
