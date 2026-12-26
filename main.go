@@ -72,6 +72,8 @@ var (
 	// 📌 سقف اتصالات هم‌زمان SQLite (جلوگیری از باز شدن کانکشن نامحدود زیر بار)
 	SUB_AGG_DB_MAX_OPEN_CONNS = envOrDefault("SUB_AGG_DB_MAX_OPEN_CONNS", "8")
 
+	SUB_AGG_FETCH_DELAY_MS = envOrDefault("SUB_AGG_FETCH_DELAY_MS", "4000")
+
 	BOT_INBOUND_FORMAT = envOrDefault("BOT_INBOUND_FORMAT", "plain")
 
 	// 📌 منبع IP کلاینت برای فایروال: legacy (پیش‌فرض، سازگار با نصب‌های موجود) | cf | xff_last
@@ -745,21 +747,62 @@ func getMD5Hash(text string) string {
 }
 
 // 📌 Data Ingestion Layer: This acts as a dumb worker. It fetches everything every X minutes without executing rotation math.
-var fetchAndCacheRunning atomic.Bool
+var (
+	fetchAndCacheMu      sync.Mutex
+	fetchAndCacheRunning bool
+	fetchAndCachePending bool
+)
+
+func fetchDelayDuration() time.Duration {
+	delayMS, err := strconv.Atoi(strings.TrimSpace(SUB_AGG_FETCH_DELAY_MS))
+	if err != nil {
+		delayMS = 4000
+	}
+	if delayMS <= 0 {
+		return 0
+	}
+	return time.Duration(delayMS) * time.Millisecond
+}
 
 func fetchAndCache() {
-	// 📌 محافظت در برابر اجرای هم‌زمان: fetchAndCache هم توسط تیکر
-	// پس‌زمینه و هم دستی (بعد از هر add/edit/toggle/delete در پنل ادمین)
-	// صدا زده می‌شود. اگر یک اجرا هنوز در حال واکشی HTTP از upstreamهاست،
-	// اجرای جدید به‌جای overlap کردن (که می‌تواند نتیجه‌ی تازه‌تر را با
-	// نتیجه‌ی قدیمی‌تر بازنویسی کند) به‌سادگی نادیده گرفته می‌شود؛ ادیت‌های
-	// جدید ادمین طبیعتاً در دور بعدی (تیکر یا فراخوانی دستی بعدی) اعمال می‌شوند.
-	if !fetchAndCacheRunning.CompareAndSwap(false, true) {
-		log.Printf("[CronFetch] یک اجرای قبلی هنوز در حال انجام است؛ این فراخوانی نادیده گرفته شد.")
+	fetchAndCacheMu.Lock()
+	if fetchAndCacheRunning {
+		fetchAndCachePending = true
+		fetchAndCacheMu.Unlock()
+		log.Printf("[CronFetch] یک اجرای قبلی هنوز در حال انجام است؛ درخواست در اجرای بعدی ادغام شد.")
 		return
 	}
-	defer fetchAndCacheRunning.Store(false)
+	fetchAndCacheRunning = true
+	fetchAndCachePending = false
+	fetchAndCacheMu.Unlock()
 
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		fetchAndCacheMu.Lock()
+		fetchAndCacheRunning = false
+		fetchAndCacheMu.Unlock()
+	}()
+
+	for {
+		fetchAndCacheOnce()
+
+		fetchAndCacheMu.Lock()
+		if fetchAndCachePending {
+			fetchAndCachePending = false
+			fetchAndCacheMu.Unlock()
+			continue
+		}
+		fetchAndCacheRunning = false
+		completed = true
+		fetchAndCacheMu.Unlock()
+		return
+	}
+}
+
+func fetchAndCacheOnce() {
 	type FetchItem struct {
 		ID            int
 		Title         string
@@ -798,7 +841,11 @@ func fetchAndCache() {
 	seenHashes := make(map[string]bool)
 	successful := 0
 
-	for _, l := range linksToFetch {
+	fetchDelay := fetchDelayDuration()
+	for i, l := range linksToFetch {
+		if i > 0 && fetchDelay > 0 {
+			time.Sleep(fetchDelay)
+		}
 		req, reqErr := http.NewRequest("GET", strings.TrimSpace(l.URL), nil)
 		if reqErr != nil {
 			log.Printf("[CronFetch] URL نامعتبر برای '%s': %v", l.Title, reqErr)
@@ -3969,6 +4016,7 @@ func main() {
 		}
 	}
 	log.Printf("⏱️  فاصله‌ی به‌روزرسانی خودکار کش کانفیگ‌ها: هر %d دقیقه", fetchIntervalMin)
+	log.Printf("⏳ فاصله‌ی بین درخواست‌های واکشی لینک‌ها (SUB_AGG_FETCH_DELAY_MS): %d میلی‌ثانیه", fetchDelayDuration().Milliseconds())
 	go func() {
 		for {
 			fetchAndCache()
